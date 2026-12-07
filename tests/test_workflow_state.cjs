@@ -29,6 +29,8 @@ for (const key of ['func', 'map', 'task', 'csv', 'xml', 'path', 'identity', 'cop
 for (const key of ['project', 'build']) {
   assert.equal(W.getStatus(W.update(state, {...state.snapshot, [key]: 'other'}), ready).assemblyCurrent, false);
 }
+const draftActions = W.getStatus(state, {...ready, pending: {xmlDirty: true}}).actions;
+for (const action of ['assemble', 'preflight', 'run']) assert.equal(draftActions[action].disabled, true);
 const edited = W.contentChanged(state, 'XML saved');
 assert.equal(W.getStatus(edited, ready).assemblyCurrent, true);
 assert.equal(W.getStatus(edited, ready).preflightCurrent, false);

@@ -7,7 +7,7 @@ function fixture() {
     classList:{add(){},remove(){}}, querySelector(){return this.table}, querySelectorAll(){return []}};
   const c = vm.createContext({S:{job:{schema:'a.xml'},projectEpoch:1,runtime:{busy:false},paramsData:{revision:'xml-1',values:{},
     param_sources:{DefaultCalcRadius:{kind:'engineering_csv',path:'a.csv',revision:'csv-1',column_index:1,values:['100']}}}},
-    $:el, post:(name,body)=>new Promise(resolve=>posts.push({name,body,resolve})),
+    $:el, confirm:()=>true, post:(name,body)=>new Promise(resolve=>posts.push({name,body,resolve})),
     get:(name,query)=>new Promise(resolve=>gets.push({name,query,resolve})),
     toast(){},refreshWorkflow(){},workflowContentChanged(){},focusStage(){},esc:String});
   vm.runInContext(fs.readFileSync('platform/frontend/editors.js','utf8'), c);
@@ -16,9 +16,7 @@ function fixture() {
     rows:[['c1','100','old comment']],editable:true,revision:'csv-1',format_revision:'format-1'};
   c.grid = grid;
   run('csvData=grid');
-  const rows = [...grid.header_rows,...grid.rows].map(row=>({children:row.map(textContent=>({textContent}))}));
-  el('csv-wrap').table = {querySelectorAll:()=>rows};
-  return {c,el,posts,gets,run,rows};
+  return {c,el,posts,gets,run};
 }
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
@@ -28,25 +26,25 @@ test('draft entered while column reload is pending cannot overwrite the saved co
   const pending = f.run('setColumn()');
   f.posts[0].resolve({ok:true,revision:'csv-2'}); await tick();
   assert.equal(f.gets.length,1);
-  f.rows[1].children[2].textContent = 'new draft'; f.run('markCsvDirty()');
+  f.run("recordCsvEdit(0,2,'new draft')");
   f.gets[0].resolve({path:'a.csv',header_rows:[['Cell ID','CalcRadius','Comment']],header_lines:1,
     rows:[['c1','200','old comment']],editable:true,revision:'csv-2',format_revision:'format-1'});
   await pending;
   assert.equal(f.c.S.csvDirty,true);
-  assert.equal(f.rows[1].children[2].textContent,'new draft');
+  assert.equal(f.run("csvDrafts.get('0:2').value"),'new draft');
   assert.notEqual(f.run('csvData.revision'),'csv-2',
     'The displayed grid still contains radius 100; using csv-2 would allow a later full save to undo radius 200.');
 });
 
 test('radius summary tracks the committed CSV snapshot when a newer draft is typed during save',async()=>{
   const f = fixture();
-  f.rows[1].children[1].textContent = '200'; f.run('markCsvDirty()');
+  f.run("recordCsvEdit(0,1,'200')");
   const pending = f.run('saveCsv()');
   assert.equal(f.posts[0].body.rows[0][1],'200');
-  f.rows[1].children[1].textContent = '300'; f.run('markCsvDirty()');
+  f.run("recordCsvEdit(0,1,'300')");
   f.posts[0].resolve({ok:true,revision:'csv-2'}); await pending;
   assert.equal(f.c.S.csvDirty,true);
-  assert.equal(f.rows[1].children[1].textContent,'300');
+  assert.equal(f.run("csvDrafts.get('0:1').value"),'300');
   assert.equal(f.c.S.paramsData.param_sources.DefaultCalcRadius.revision,'csv-2');
   assert.deepEqual(JSON.parse(JSON.stringify(f.c.S.paramsData.param_sources.DefaultCalcRadius.values)),['200']);
 });
@@ -55,7 +53,7 @@ test('saving the table does not silently rebase an older unsaved radius draft',a
   const f = fixture(), input = f.el('radius');
   input.dataset = {tag:'DefaultCalcRadius'}; input.value = '120'; f.c.radius = input;
   f.run('markParamDirty(radius)');
-  f.rows[1].children[1].textContent = '200'; f.run('markCsvDirty()');
+  f.run("recordCsvEdit(0,1,'200')");
   const pending = f.run('saveCsv()');
   f.posts[0].resolve({ok:true,revision:'csv-2'}); await pending;
   assert.equal(f.c.S.xmlDirty,true);

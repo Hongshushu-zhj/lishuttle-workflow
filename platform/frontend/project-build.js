@@ -2,9 +2,12 @@
 "use strict";
 
 function applyProjectState(st, {preserveMachineDraft = false} = {}) {
+  const presetChanged = st.project === S.project && st.project_config?.PRESET !== S.projectConfig?.PRESET;
+  S.closeConsoleTransport?.();
   const machineDraft = preserveMachineDraft ? MACHINE_KEYS.filter(key=>S.configTouched?.has(key) ||
       S.projectDraft?.[key] !== S.projectConfig?.[key])
     .map(key=>({key,value:S.projectDraft[key],manual:S.projectManualFields?.has(key),touched:S.configTouched?.has(key)})) : [];
+  S.confirmedAssembly = st.assembly_preview_version === 2;
   S.project = st.project;
   S.profileId = st.profile_id;
   S.profileRevision = st.profile_revision;
@@ -35,7 +38,8 @@ function applyProjectState(st, {preserveMachineDraft = false} = {}) {
   $("local-path-status").textContent = '选择地图与任务运行配置后识别本地路径。';
   $("task-binding-note").textContent = '选择工参及地图后可保存；对应关系仅在当前项目生效。';
   S.projectEpoch = (S.projectEpoch || 0) + 1;
-  S.job = null;
+  S.job = null; S.buildRun=null; S.buildRunRetry=null;
+  S.checkPresetEpoch = presetChanged ? S.projectEpoch : null;
   resetRuntimeConfigs();
   S.workflow = null; S.runVerdict = null; S.assemblyUnconfirmed=false;
   S.city = null;
@@ -129,6 +133,7 @@ function editProjectConfig(key, value) {
   S.configTouched.add(key);
   S.projectManualFields.add(key);
   configDraftNote(key);
+  if (key === 'PRESET') refreshWorkflow();
 }
 
 function buildPresets() { return S.projectDetection?.presets || S.buildWorkflow?.presets || {}; }
@@ -154,7 +159,10 @@ function renderBuildControls() {
   const status = selectedBuildStatus();
   const directory = status?.directory_exists ? '已生成' : '尚未生成（点击编译后创建）';
   $('build-summary').textContent = `预设：${draft.PRESET || '待选择'} · 构建目录：${draft.BUILD_SUBDIR || '由预设自动确定'} · ${directory}` +
-    ` · 程序：${status?.built ? (status.executable || draft.EXE_NAME || '已识别') + '（仅确认文件存在；最新源码是否编译成功请查看本次日志）' : '编译后自动识别'}`;
+    ` · 程序：${status?.exe_path || status?.executable || '待识别'}` +
+    ` · 状态：${({missing:'缺少程序', stale:'需要重新编译', ready:'已就绪', unknown:'待确认'})[status?.build_state] || '待确认'}` +
+    (status?.reason ? `。${status.reason}` : '') +
+    (status?.tracked_inputs?.length ? `。跟踪文件：${status.tracked_inputs.join('、')}` : '');
 }
 function chooseBuildMode(mode) {
   const presets = buildPresets();
@@ -423,6 +431,8 @@ async function useExecutableTransition() {
 }
 
 function applyBuildStatus(result, sentDraft = {...S.projectDraft}) {
+  const presetChanged = result.build_values?.PRESET != null && result.build_values.PRESET !== S.projectConfig.PRESET;
+  const awaitingPreset = S.checkPresetEpoch != null && S.checkPresetEpoch === S.projectEpoch;
   S.profileRevision = result.profile_revision || S.profileRevision;
   const sameSelection = S.projectDraft.PRESET === sentDraft.PRESET;
   Object.entries(result.build_values || {}).forEach(([key,value]) => {
@@ -437,8 +447,9 @@ function applyBuildStatus(result, sentDraft = {...S.projectDraft}) {
   });
   S.buildWorkflow = result.build_workflow || S.buildWorkflow;
   S.projectEpoch = (S.projectEpoch || 0) + 1;
-  S.job = null;
+  S.job = null; S.buildRun=null; S.buildRunRetry=null;
   S.workflow = null; S.runVerdict = null; S.runFingerprint = null;
+  S.checkPresetEpoch = presetChanged || awaitingPreset ? S.projectEpoch : null;
   resetRuntimeConfigs(); clearRuntimeEvidence();
   invalidateSchemaPreview();
   taskIdentityChanged();

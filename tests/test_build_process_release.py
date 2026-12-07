@@ -30,7 +30,7 @@ class BuildProcessReleaseTests(unittest.TestCase):
         shutil.copy2(Path(os.environ['SystemRoot']) / 'System32/cmd.exe', helper)
         # A controlled process with an inherited output handle. It performs no
         # compilation and exits only when the owning test's Job is reclaimed.
-        daemon = self.root / 'helper.bat'
+        daemon = self.root / f'{helper_name}.bat'
         daemon.write_text('@echo off\n:wait\ngoto wait\n', encoding='ascii')
         release = self.root / 'release-worker'
         product = self.root / 'worker-finished'

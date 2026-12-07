@@ -8,7 +8,7 @@ async function loadParams() {
     $('params-area').innerHTML = '';
     $('params-toolbar').classList.add('hidden');
   }
-  const r = await get("params", `schema=${encodeURIComponent(job.schema)}&func=${encodeURIComponent(func)}&all=1`);
+  const r = await get("params", `schema=${encodeURIComponent(job.schema)}&func=${encodeURIComponent(func)}&all=1${S.confirmedAssembly ? "&edit=1" : ""}`);
   if (S.xmlDirty || job !== S.job || func !== (S.func || S.job.func) || request !== parameterRequest || editRevision !== parameterEditRevision) return;
   if (r.error) return toast(r.error, false);
   S.paramsForJob = job;
@@ -17,8 +17,9 @@ async function loadParams() {
 
 function renderParams(r) {
   if (S.xmlDirty) return;
+  if ($('xml-save-conflict')) $('xml-save-conflict').hidden = true;
   S.paramsData = r;
-  if (S.job?.mode === 'existing' && r.revision) rememberRuntimeRevision(r.revision);
+  if (S.job?.mode === 'existing' && r.revision && !r.edit) rememberRuntimeRevision(r.revision);
   if (S.job?.mode === 'existing' && r.inputs) applyRuntimeEngineering(r.inputs);
   if (typeof renderIndoorBuildingExport === 'function') renderIndoorBuildingExport(r);
   const area = $("params-area");
@@ -44,8 +45,8 @@ function renderParams(r) {
   $('params-source').textContent = `实际读取与编辑文件：${r.file || '当前运行 XML'}${r.schema_name ? ` · name=${r.schema_name}` : ''}。字典中但当前 XML 未定义的字段不作为已配置参数显示。` +
     (indoor ? '下方室内射线与接收参数直接保存到当前 XML，无需重新编译程序。' : '');
   const review = profile.source_review || {};
-  const reviewText = review.status === 'matched' ? '当前项目源码与调研版本一致' : review.status === 'changed'
-    ? `当前项目源码存在差异，功能范围待复核：${(review.changed || []).join('、')}` : '当前项目源码不完整，使用已调研版本的参考范围';
+  const reviewText = review.status === 'missing' ? '缺少部分参考源码文件，参数范围以已调研版本为参考。'
+    : '参数范围以已调研版本为参考，当前项目的源码版本未经核对。';
   const required = profile.missing_required || [], optional = profile.missing_optional || [];
   const missingIndoor = indoor ? [...new Set([...required, ...optional])].filter(tag =>
     ['MaxRayNumber','MaxDeepth','MaxReflection','MaxDiffraction','MaxPenetration','IndoorRxPowerSF','IndoorSinrSF','IsForcedCalc'].includes(tag)) : [];
@@ -75,7 +76,7 @@ function renderParams(r) {
       const v = csvRadius ? (source.values.length === 1 ? source.values[0] : '')
         : p.display_value ?? (r.values[p.name] !== undefined ? r.values[p.name] : (p.default || ""));
       const tr = document.createElement("tr");
-      const input = p.read_only ? `<textarea readonly aria-label="${attr(p.name)} 原始配置">${esc(v)}</textarea>` : p.type === "bool"
+      const input = p.read_only ? `<textarea readonly data-readonly-tag="${attr(p.name)}" aria-label="${attr(p.name)} 原始配置">${esc(v)}</textarea>` : p.type === "bool"
         ? `<select data-tag="${attr(p.name)}">${!['true','false'].includes(v) ? `<option value="${attr(v)}" selected>当前值：${esc(v) || '（空）'}</option>` : ''}<option ${v === "true" ? "selected" : ""}>true</option><option ${v === "false" ? "selected" : ""}>false</option></select>`
         : `<input data-tag="${attr(p.name)}" value="${attr(v)}" ${csvRadius ? `${source.editable ? '' : 'disabled'} placeholder="${source.values.length > 1 ? '各小区半径不同；填写后统一修改 CSV' : '请在工参 CSV 中配置'}"` : ''}>`;
       const description = csvRadius ? `优先读取工参 CSV 的 ${esc(source.column || 'CalcRadius')} 列；在此填写将统一修改所有小区，逐小区修改请使用工参编辑。<br>` +
@@ -96,7 +97,9 @@ function renderParams(r) {
   }
   area.querySelectorAll("input[data-tag],select[data-tag]").forEach(el => {
     el.addEventListener("input", () => markParamDirty(el));
-    el.addEventListener("change", () => saveParameter(el, job));
+    el.addEventListener("change", () => {
+      if (typeof Workbench === "undefined" || !Workbench.isMoving()) return saveParameter(el, job);
+    });
   });
   area.querySelectorAll("button[data-default-tag]").forEach(button => {
     button.onclick = () => restoreParameterDefault(button, job);
@@ -151,7 +154,7 @@ async function discardParameterChanges() {
   const job = S.job, func = S.func || job.func, epoch = S.projectEpoch;
   const request = ++parameterRequest, revision = parameterEditRevision;
   try {
-    const r = await get('params', `schema=${encodeURIComponent(job.schema)}&func=${encodeURIComponent(func)}&all=1`);
+    const r = await get('params', `schema=${encodeURIComponent(job.schema)}&func=${encodeURIComponent(func)}&all=1${S.confirmedAssembly ? '&edit=1' : ''}`);
     if (job !== S.job || epoch !== S.projectEpoch || func !== (S.func || S.job.func) || request !== parameterRequest || revision !== parameterEditRevision || S.parameterWrites) return;
     if (r.error) return toast(r.error, false);
     parameterDrafts.clear();
@@ -164,16 +167,20 @@ async function discardParameterChanges() {
 async function restoreParameterDefault(button, job) {
   if (!job || job !== S.job || S.xmlDirty || S.parameterWrites || S.runtime?.busy) return;
   if (button.dataset.defaultTag === 'EngineeringFilePath' && !guardCsvChanges()) return;
+  const tag = button.dataset.defaultTag, defaults = S.paramsData?.thirdpart_defaults?.[tag];
+  if (!defaults?.available || !confirm(`恢复 ${tag} 的 ThirdPart 默认值？\n当前值：${S.paramsData.values[tag] || '（空）'}\n默认值：${defaults.value || '（空）'}\n来源：${defaults.source}`)) return;
   button.disabled = true;
   const epoch = S.projectEpoch;
   parameterWriteStarted();
   try {
-    const res = await post('param_default', {schema:job.schema, tag:button.dataset.defaultTag, revision:S.paramsData?.revision});
+    const preview = {tag, default_preview:{value:defaults.value,source:defaults.source}};
+    const res = S.paramsData?.edit ? await post('save_edit',{...S.paramsData.edit,...preview,use_default:true}) :
+      await post('param_default', {schema:job.schema,...preview,revision:S.paramsData?.revision});
     if (job !== S.job || epoch !== S.projectEpoch) return;
-    if (!res.ok) return toast(editorFailure(res), false);
+    if (!res.ok) { if (res.versions) showSaveConflict('xml',res,null); return toast(editorFailure(res), false); }
     if (S.paramsData && res.revision) S.paramsData.revision = res.revision;
     if (job.mode === 'existing' && res.revision) rememberRuntimeRevision(res.revision);
-    workflowContentChanged('XML 默认值已保存');
+    workflowContentChanged('XML 默认值已保存', true);
     if (button.dataset.defaultTag === 'EngineeringFilePath' && job.mode === 'existing') await reloadRuntimeEngineering(job);
     if (!S.xmlDirty) await loadParams();
     toast(`${button.dataset.defaultTag} 已写入 ThirdPart 默认值（原文件备份 .bak）`);
@@ -191,7 +198,20 @@ function markParamDirty(el) {
   el.classList.add('dirty');
   refreshWorkflow();
 }
-async function saveParameter(el, job) {
+function showSaveConflict(kind, result, confirm) {
+  const box=$(kind+'-save-conflict'); box.replaceChildren(); box.hidden=false;
+  for (const [key,label] of [['opened','打开时'],['current','磁盘当前值'],['draft','编辑草稿']]) {
+    const title=document.createElement('strong'), text=document.createElement('pre');
+    title.textContent=label; text.textContent=result.versions[key] ?? '无法读取'; box.append(title,text);
+  }
+  const button=(label,action)=>{const b=document.createElement('button'); b.type='button'; b.textContent=label; b.onclick=action; box.append(b);};
+  if (confirm && result.confirmation) button(result.merge ? '保留磁盘其他修改，保存此字段' : '确认覆盖当前字段',confirm);
+  button('另存草稿',()=>{
+    const url=URL.createObjectURL(new Blob([result.versions.draft],{type:'text/plain;charset=utf-8'}));
+    const a=document.createElement('a'); a.href=url; a.download=kind==='csv'?'工参草稿.csv':'参数值草稿.txt'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+  });
+}
+async function saveParameter(el, job, confirmation=null) {
   if (S.inputTransition) return;
   if (!job || job !== S.job) return;
   markParamDirty(el);
@@ -207,13 +227,23 @@ async function saveParameter(el, job) {
   return queueParameterWrite(async () => {
    try {
     if (job !== S.job || epoch !== S.projectEpoch) return;
-    const res = await post('param_write', {schema:job.schema, tag, value, revision:S.paramsData?.revision,
+    const edit = confirmation || (tag !== 'DefaultCalcRadius' && S.paramsData?.edit);
+    const res = tag==='DefaultCalcRadius' && source?.edit && S.paramsData?.edit ? await post('save_edit',{...source.edit,column:'CalcRadius',value,owner_id:S.paramsData.edit.edit_id})
+      : edit ? await post('save_edit',{...edit,tag,value}) : await post('param_write', {schema:job.schema, tag, value, revision:S.paramsData?.revision,
       ...(source?.kind === 'engineering_csv' ? {source_revision:source.revision, format_revision:source.format_revision} : {})});
     if (job !== S.job || epoch !== S.projectEpoch) return;
-    if (!res.ok) return toast(editorFailure(res), false);
+    if (!res.ok) {
+      if (res.versions) showSaveConflict(tag==='DefaultCalcRadius'?'csv':'xml',res,parameterDrafts.size===1 ? ()=>{
+        if (el.value===value && el.editorRevision===revision && job===S.job && parameterDrafts.size===1)
+          void saveParameter(el,job,res.confirmation);
+      } : null);
+      return toast(editorFailure(res),false);
+    }
+    if (res.edit && res.target==='engineering_csv') source.edit=res.edit;
+    else if (res.edit) S.paramsData.edit=res.edit;
     if (S.paramsData && res.revision) S.paramsData.revision = res.revision;
     if (job.mode === 'existing' && res.revision) rememberRuntimeRevision(res.revision);
-    workflowContentChanged(res.target === 'engineering_csv' ? 'CSV 参数已保存' : 'XML 参数已保存');
+    workflowContentChanged(res.target === 'engineering_csv' ? 'CSV 参数已保存' : 'XML 参数已保存', true);
     if (el.editorRevision === revision && el.value === value) { parameterDrafts.delete(el); el.classList.remove('dirty'); }
     S.xmlDirty = parameterDrafts.size > 0;
     if (tag === 'EngineeringFilePath' && S.job?.mode === 'existing') {
@@ -229,6 +259,7 @@ async function saveParameter(el, job) {
       if (!S.csvDirty) { csvData = null; $('csv-wrap').textContent = '计算半径已写入 CSV，请重新加载查看'; }
     }
     refreshWorkflow();
+    if (res.edit && !S.xmlDirty) await loadParams();
     toast(res.target === 'engineering_csv' ? res.message : `${tag} 已写入 ${job.schema}（原文件备份 .bak）`);
    } catch (error) { toast(error.message, false); }
    finally { parameterWriteFinished(); }
@@ -247,9 +278,9 @@ function refreshCsvDirtyState() {
   if (S.csvDirty && msg) msg.textContent = 'CSV 有未保存编辑；请保存或明确放弃后继续。';
   refreshWorkflow();
 }
-function markCsvDirty() {
+function markCsvDirty(dirty = true) {
   if (S.inputTransition) return;
-  S.csvDirty = true;
+  S.csvDirty = dirty;
   csvEditRevision++;
   refreshCsvDirtyState();
 }
@@ -271,9 +302,10 @@ async function loadCsv(discard = false, afterWrite = false) {
   if (!path) return toast('没有 CSV 路径，先在左侧选任务', false);
   const request = ++csvRequest, revision = csvEditRevision;
   try {
-    const data = await get('csv', `path=${encodeURIComponent(path)}${job ? `&schema=${encodeURIComponent(job.schema)}` : ''}`);
+    const data = await get('csv', `path=${encodeURIComponent(path)}${S.confirmedAssembly ? '&edit=1' : ''}${job ? `&schema=${encodeURIComponent(job.schema)}` : ''}`);
     if (request !== csvRequest || epoch !== S.projectEpoch || job !== S.job || path !== $('csv-path').value || revision !== csvEditRevision) return;
     if (data.error) return toast(data.error, false);
+    if ($('csv-save-conflict')) $('csv-save-conflict').hidden=true;
     csvData = data;
     S.csvDirty = false;
     renderCsv();
@@ -281,39 +313,130 @@ async function loadCsv(discard = false, afterWrite = false) {
     return true;
   } catch (error) { toast(error.message, false); }
 }
+const CSV_ROW_HEIGHT = 28;
+let csvDrafts = new Map(), csvResize;
+function recordCsvEdit(row, column, value) {
+  const key = `${row}:${column}`;
+  if (!csvWriting && csvData.rows[row][column] === value) csvDrafts.delete(key);
+  else csvDrafts.set(key, {row,column,value});
+  markCsvDirty(csvDrafts.size > 0);
+}
+function csvValueError(rule, value) {
+  if (!rule) return '';
+  const n = Number(value);
+  if (!/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(value.trim()) || !Number.isFinite(n))
+    return `${rule.label}必须为有限数值`;
+  if (rule.low != null && (n < rule.low || n > rule.high)) return `${rule.label}应在 ${rule.low} 至 ${rule.high} 之间`;
+  return '';
+}
+function csvRange(count, scroll, height) {
+  const screen = Math.max(1, Math.ceil(height / CSV_ROW_HEIGHT));
+  const first = Math.floor(scroll / CSV_ROW_HEIGHT);
+  return [Math.max(0, first - screen), Math.min(count, first + screen * 2)];
+}
 function renderCsv() {
-  const mk = (row, tag) => row.map(c => `<${tag}>${esc(c)}</${tag}>`).join('');
-  const headers = csvData.header_rows || [csvData.header_zh || [], csvData.header_en || []];
-  const editable = csvData.editable !== false;
-  const head = headers.map(row => `<tr>${mk(row, 'td')}</tr>`).join('');
-  const body = csvData.rows.map((row,i) => `<tr data-i="${i}">${row.map(c => `<td${editable ? ' contenteditable' : ''}>${esc(c)}</td>`).join('')}</tr>`).join('');
-  $('csv-wrap').innerHTML = `<table>${head}${body}</table>`;
-  $('csv-wrap').oninput = editable ? markCsvDirty : null;
-  $('csv-msg').textContent = `编码 ${csvData.encoding} · ${headers.length} 行表头 · ${csvData.rows.length} 行数据` +
-    (editable ? '' : ` · 只读：${csvData.read_only_reason || '工参格式未确认'}`);
+  const data = csvData, wrap = $('csv-wrap'), headers = data.header_rows || [data.header_zh || [], data.header_en || []];
+  csvDrafts = new Map();
+  csvResize?.disconnect();
+  const width = data.rows.reduce((n,r)=>Math.max(n,r.length), Math.max(1,...headers.map(r=>r.length)));
+  const head = headers.map(row=>`<tr>${row.map(c=>`<th>${esc(c)}</th>`).join('')}</tr>`).join('');
+  wrap.innerHTML = `<table style="width:${width * 128}px"><thead>${head}</thead><tbody></tbody></table>`;
+  wrap.scrollTop = 0;
+  let previous = '';
+  const paint = () => {
+    if (csvData !== data) return;
+    const [start,end] = csvRange(data.rows.length,wrap.scrollTop,wrap.clientHeight || 280);
+    if (`${start}:${end}` === previous) return;
+    previous = `${start}:${end}`;
+    const spacer = n=>`<tr aria-hidden="true" class="csv-space"><td colspan="${width}" style="height:${n * CSV_ROW_HEIGHT}px"></td></tr>`;
+    const body = wrap.querySelector('tbody');
+    if (!body) return;
+    if (!body.firstElementChild) body.innerHTML = spacer(0) + spacer(0);
+    for (const tr of body.querySelectorAll('tr[data-i]')) {
+      const r = Number(tr.dataset.i);
+      if (r < start || r >= end) tr.remove();
+    }
+    body.firstElementChild.firstElementChild.style.height = `${start * CSV_ROW_HEIGHT}px`;
+    body.lastElementChild.firstElementChild.style.height = `${(data.rows.length-end) * CSV_ROW_HEIGHT}px`;
+    let next = body.firstElementChild.nextElementSibling;
+    for (let r=start; r<end; r++) {
+      if (next.dataset.i === String(r)) { next = next.nextElementSibling; continue; }
+      const row = data.rows[r];
+      const cells = row.map((value,c)=>{
+        const draft = csvDrafts.get(`${r}:${c}`), rule = data.rules?.[c];
+        const error = draft && csvValueError(rule,draft.value);
+        const title = error || (rule?.tilt ? '请核对设备允许的下倾角范围' : '');
+        const editable = data.editable !== false ? ` contenteditable="${!(S.runtime?.busy || S.inputTransition)}"` : '';
+        return `<td data-col="${c}"${editable}${error ? ' aria-invalid="true"' : ''} title="${title}">${esc(draft?.value ?? value)}</td>`;
+      });
+      next.insertAdjacentHTML('beforebegin',`<tr data-i="${r}">${cells.join('')}</tr>`);
+    }
+  };
+  wrap.onscroll = paint;
+  if (typeof ResizeObserver !== 'undefined') { csvResize = new ResizeObserver(paint); csvResize.observe(wrap); }
+  paint();
+  wrap.onpaste = e=>{
+    if (!e.target.isContentEditable) return;
+    e.preventDefault();
+    document.execCommand('insertText',false,e.clipboardData.getData('text/plain'));
+  };
+  wrap.onkeydown = e=>{ if (e.key === 'Enter' && !e.isComposing && e.target.matches('td[data-col]')) e.preventDefault(); };
+  wrap.oninput = e=>{
+    const cell = e.target.closest('td[data-col]');
+    if (!cell || data !== csvData || data.editable === false || S.inputTransition || S.runtime?.busy) return;
+    const row = Number(cell.parentElement.dataset.i), col = Number(cell.dataset.col);
+    recordCsvEdit(row,col,cell.innerText);
+    const rule = data.rules?.[col], error = csvValueError(rule,cell.innerText);
+    cell.setAttribute('aria-invalid',String(!!error));
+    cell.title = error || (rule?.tilt ? '请核对设备允许的下倾角范围' : '');
+    if (cell.title) $('csv-msg').textContent = `第 ${row+1} 行，${cell.title}`;
+  };
+  $('csv-msg').textContent = `编码 ${data.encoding} · ${headers.length} 行表头 · ${data.rows.length} 行数据` +
+    (data.editable === false ? ` · 只读：${data.read_only_reason || '工参格式未确认'}` : '');
+}
+function confirmCsvChanges(data, changes) {
+  const rows = new Set(), columns = new Set(), examples = [];
+  for (const {row,column,value} of changes) {
+    const old = data.rows[row][column] ?? '';
+    if (old === value && column < data.rows[row].length) continue;
+    const rule = data.rules?.[column], error = csvValueError(rule,value);
+    if (error) { toast(`第 ${row+1} 行，${error}`,false); return false; }
+    rows.add(row);
+    const label = data.header_rows?.find(r=>r[column])?.[column] || rule?.label || `第 ${column+1} 列`;
+    columns.add(label);
+    if (examples.length < 3) examples.push(`第 ${row+1} 行 ${label}：${old.slice(0,80)} → ${value.slice(0,80)}`);
+  }
+  if (!rows.size) { toast('没有待保存的修改',false); return false; }
+  return confirm(`将修改 ${rows.size} 行。列：${[...columns].join('、')}\n${examples.join('\n')}\n确认备份并保存？`);
 }
 async function saveCsv() {
   if (!csvData || csvData.editable === false || csvWriting || S.runtime?.busy || S.parameterWrites) return;
-  const data = csvData, path = $('csv-path').value, epoch = S.projectEpoch, revision = csvEditRevision;
-  const table = $('csv-wrap').querySelector('table');
-  if (!table) return;
-  const trs = table.querySelectorAll('tr'), grab = tr => [...tr.children].map(td => td.textContent);
-  const headerCount = data.header_rows?.length ?? data.header_lines ?? 2;
-  const headers = [...trs].slice(0,headerCount).map(grab);
+  const data = csvData, path = $('csv-path').value, epoch = S.projectEpoch;
+  const changes = [...csvDrafts.values()];
+  if (!confirmCsvChanges(data,changes)) return;
+  const headers = data.header_rows || [data.header_zh || [],data.header_en || []];
+  const rows = data.rows.slice();
+  for (const {row,column,value} of changes) {
+    if (rows[row] === data.rows[row]) rows[row] = rows[row].slice();
+    rows[row][column] = value;
+  }
   const body = {path:data.path, schema:S.job?.schema || '', revision:data.revision, format_revision:data.format_revision,
-    header_rows:headers, header_lines:headerCount, header_zh:headers[0] || [], header_en:headers[1] || [],
-    rows:[...trs].slice(headerCount).map(grab)};
+    header_rows:headers, header_lines:headers.length, header_zh:headers[0] || [], header_en:headers[1] || [], rows};
   csvWriting = true;
   csvRequest++;
   try {
-    const r = await post('csv_save', body);
+    const r = data.edit ? await post('save_edit',{...data.edit,changes}) : await post('csv_save', body);
     if (data !== csvData || path !== $('csv-path').value || epoch !== S.projectEpoch) return;
     if (r.ok) {
+      if (r.edit) data.edit=r.edit;
       if (r.revision) data.revision = r.revision;
-      workflowContentChanged('CSV 已保存');
-      if (revision === csvEditRevision) { S.csvDirty = false; Object.assign(csvData,{header_rows:headers,header_lines:headerCount,rows:body.rows}); }
-      updateRadiusVersion({...data, rows:body.rows}, r.revision);
-    }
+      workflowContentChanged('CSV 已保存', true);
+      data.rows = rows;
+      data.revision = r.edit?.edit_id || data.revision;
+      for (const [key,edit] of csvDrafts) if (rows[edit.row][edit.column] === edit.value) csvDrafts.delete(key);
+      S.csvDirty = csvDrafts.size > 0;
+      updateRadiusVersion(data,data.revision);
+    } else if (r.versions) showSaveConflict('csv',r,null);
     $('csv-msg').textContent = r.ok ? r.message || 'CSV 已保存' : editorFailure(r);
     refreshCsvDirtyState();
     toast(r.ok ? 'CSV 已保存（原文件备份 .bak）' : editorFailure(r), r.ok);
@@ -326,6 +449,7 @@ function updateRadiusVersion(data, revision) {
   const radiusDraft = [...parameterDrafts.keys()].some(el => el.dataset.tag === 'DefaultCalcRadius');
   if (source?.path === data.path && revision && !radiusDraft) {
     source.revision = revision;
+    if (data.edit) source.edit=data.edit;
     const index = source.column_index;
     if (Number.isInteger(index)) {
       source.values = [...new Set(data.rows.filter(row=>row.some(Boolean)).map(row=>row[index] || ''))];
@@ -341,17 +465,29 @@ async function setColumn() {
   const data = csvData, path = $('csv-path').value, epoch = S.projectEpoch;
   const col = $('csv-col').value.trim(), val = $('csv-val').value;
   if (!col) return toast('填列名', false);
+  const normalize = v=>v.toLowerCase().replace(/[\s_()（）°-]/g,'');
+  let column = data.columns?.[col];
+  if (column == null || column < 0) {
+    const matches = new Set();
+    for (const header of data.header_rows || []) header.forEach((label,i)=>{ if (normalize(label)===normalize(col)) matches.add(i); });
+    if (matches.size !== 1) return toast('未找到唯一的工参列',false);
+    column = [...matches][0];
+  }
+  function* edits() {
+    for (let row=0;row<data.rows.length;row++) if (data.rows[row].some(Boolean)) yield {row,column,value:val};
+  }
+  if (!confirmCsvChanges(data,edits())) return;
   const revision = csvEditRevision;
   csvWriting = true;
   csvRequest++;
   try {
-    const r = await post('csv_column', {path:data.path, schema:S.job?.schema || '', column:col,value:val,
+    const r = data.edit ? await post('save_edit',{...data.edit,column:col,value:val}) : await post('csv_column', {path:data.path, schema:S.job?.schema || '', column:col,value:val,
       revision:data.revision,format_revision:data.format_revision});
     if (data !== csvData || path !== $('csv-path').value || epoch !== S.projectEpoch) return;
     $('csv-msg').textContent = r.ok ? r.message || '' : editorFailure(r);
     if (r.ok) {
       data.revision = null;
-      workflowContentChanged('CSV 整列已保存');
+      workflowContentChanged('CSV 整列已保存', true);
       // A draft typed while the column request was pending stays based on the
       // earlier grid and must be reloaded explicitly before overwriting it.
       if (revision !== csvEditRevision) {
@@ -364,7 +500,21 @@ async function setColumn() {
         updateRadiusVersion(csvData, csvData.revision);
         toast('整列已设置并保存');
       } else toast('整列已写入；表格尚未刷新，草稿已保留，请重新加载后核对', false);
-    } else toast(editorFailure(r), false);
+    } else { if (r.versions) showSaveConflict('csv',r,null); toast(editorFailure(r), false); }
   } catch (error) { toast(error.message, false); }
   finally { csvWriting = false; }
+}
+
+function renderHistoryComparison(report) {
+  const value = v => v == null ? '（未记录）' : v === '' ? '（空）' : v;
+  const lines = [`历史会话 ${report.sid} → 当前已保存配置`];
+  for (const {field,old,current} of report.changes || []) lines.push(`${field}：${value(old)} → ${value(current)}`);
+  if (!report.archive_available) lines.push('未找到历史 XML 归档，无法比较参数。');
+  else if (!report.parameters?.length) lines.push('XML 参数没有差异。');
+  else for (const {path,action,old,current} of report.parameters) {
+    const label = {added:'新增',removed:'删除',changed:'修改'}[action];
+    lines.push(`${label} ${path}：${value(old)} → ${value(current)}`);
+  }
+  lines.push('比较范围：任务选择与已保存的 XML；不会比较所引用文件的内容。');
+  $('history-comparison-text').textContent = lines.join('\n');
 }

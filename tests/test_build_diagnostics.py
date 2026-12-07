@@ -77,9 +77,11 @@ class BuildDiagnosticsTests(unittest.TestCase):
     def test_unknown_toolchain_reports_why_safe_wait_continues(self):
         release = threading.Event()
         class BlockingOutput:
-            def __iter__(self):
+            def __init__(self):
+                self.buffer = self
+            def read1(self, size):
                 release.wait(5)
-                return iter(())
+                return b''
             def close(self):
                 pass
         tree = SimpleNamespace(proc=SimpleNamespace(stdout=BlockingOutput()), cleanup_error='',

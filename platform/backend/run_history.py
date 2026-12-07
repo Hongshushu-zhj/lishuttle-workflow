@@ -8,7 +8,6 @@ products change or an archive copy fails.
 
 from datetime import datetime, timezone
 import copy
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,14 +15,25 @@ import re
 import tempfile
 import threading
 import warnings
+import xml.etree.ElementTree as ET
+
+from run_files import CHUNK as _CHUNK, checked_schema_bytes, copy_content, matches_bytes, read_stable, same_content
 
 
-_CHUNK = 1024 * 1024
 _SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z')
 
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec='microseconds')
+
+
+def _project_path(value):
+    if not isinstance(value, (str, Path)) or not value or '\0' in str(value):
+        return None
+    try:
+        return Path(value).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def _pid_alive(pid):
@@ -62,17 +72,9 @@ def _pid_alive(pid):
         return True
 
 
-def _fingerprint(path):
-    path = Path(path)
-    before = path.stat()
-    digest = hashlib.sha256()
-    with path.open('rb') as source:
-        for chunk in iter(lambda: source.read(_CHUNK), b''):
-            digest.update(chunk)
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise OSError('文件在读取期间发生变化')
-    return {'size': after.st_size, 'mtime_ns': after.st_mtime_ns, 'sha256': digest.hexdigest()}
+def _archive_stamp(path):
+    with read_stable(path) as (_, metadata):
+        return metadata
 
 
 def _json_bytes(value):
@@ -108,6 +110,41 @@ def _atomic_json(path, value):
         _cleanup_temporary(temporary)
 
 
+def compare_xml(before, after):
+    def fields(raw):
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as exc:
+            raise ValueError(f'运行配置 XML 无法解析：{exc}') from exc
+        if root.tag != 'RuntimeSchema':
+            raise ValueError('运行配置缺少 RuntimeSchema 根节点')
+        values = {}
+
+        def visit(node, path, depth):
+            if depth > 100:
+                raise ValueError('运行配置的 XML 嵌套超过比较上限')
+            text = node.text or ''
+            if node is not root or text.strip():
+                values[path] = text if not len(node) or text.strip() else ''
+            for attr, value in node.attrib.items():
+                values[path + '/@' + attr] = value
+            counts = {}
+            for child in node:
+                counts[child.tag] = counts.get(child.tag,0) + 1
+                child_path = f'{path}/{child.tag}[{counts[child.tag]}]'
+                visit(child,child_path,depth+1)
+                if (child.tail or '').strip():
+                    values[child_path + '/following-text()'] = child.tail
+
+        visit(root,'/RuntimeSchema',0)
+        return values
+
+    old, new = fields(before), fields(after)
+    return [dict(path=path, action='added' if path not in old else 'removed' if path not in new else 'changed',
+                 old=old.get(path), current=new.get(path))
+            for path in dict.fromkeys([*old,*new]) if old.get(path) != new.get(path)]
+
+
 class RunHistory:
     """A lazily created store; constructing or reading an absent store is read-only."""
 
@@ -141,34 +178,30 @@ class RunHistory:
     def _write(self, record):
         _atomic_json(self._directory(record['sid']) / 'session.json', record)
 
-    def _copy_file(self, source, destination, expected_sha256=None):
-        """Stream to a temporary copy, then verify and publish it atomically."""
-        source, destination = Path(source), Path(destination)
-        before = source.stat()
+    def _copy_file(self, source, destination, expected=None, previous=None):
+        """Publish a stable copy after checking its bytes against any reference."""
+        destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         descriptor, name = tempfile.mkstemp(prefix='.archive-', suffix='.tmp', dir=destination.parent)
         temporary = Path(name)
-        digest = hashlib.sha256()
-        size = 0
         try:
             with os.fdopen(descriptor, 'wb') as archived:
-                with source.open('rb') as original:
-                    for chunk in iter(lambda: original.read(_CHUNK), b''):
-                        archived.write(chunk)
-                        digest.update(chunk)
-                        size += len(chunk)
-                    archived.flush()
-                    os.fsync(archived.fileno())
-            after = source.stat()
-            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                raise OSError('文件在归档期间发生变化')
-            checksum = digest.hexdigest()
-            if expected_sha256 and checksum != expected_sha256:
-                raise OSError('文件内容与本次验证摘要不一致')
+                metadata = copy_content(source, archived)
+                archived.flush()
+                os.fsync(archived.fileno())
+            if expected is not None:
+                equal = matches_bytes(temporary, expected) if isinstance(expected, bytes) else same_content(temporary, expected)
+                if not equal:
+                    raise OSError('文件内容与本次检查时的副本不一致')
+            if previous is not None and same_content(temporary, previous):
+                return None
             os.replace(temporary, destination)
-            return {'sha256': checksum, 'size': size, 'mtime_ns': after.st_mtime_ns}
+            return {'size': metadata['size'], 'mtime_ns': metadata['mtime_ns']}
         finally:
             _cleanup_temporary(temporary)
+
+    def _previous_log(self, sid, index):
+        return self._directory(sid) / 'inputs' / f'.previous-log-{index}'
 
     @staticmethod
     def _source_path(value, cwd):
@@ -210,48 +243,67 @@ class RunHistory:
                         continue
                     target = directory / 'inputs' / (kind + ('.xml' if kind == 'schema' else '.json'))
                     try:
-                        fingerprint = self._copy_file(source, target,
-                            context.get('schema_digest') if kind == 'schema' else None)
-                        record['snapshots'].append(dict(kind=kind, source=str(source), archive_path=str(target),
-                                                        **fingerprint))
+                        info = self._copy_file(source, target,
+                            checked_schema_bytes(context) if kind == 'schema' else None)
+                        record['snapshots'].append(dict(kind=kind, source=str(source), archive_path=str(target), **info))
                     except OSError as error:
                         record['snapshot_issues'].append({'path': str(source), 'message': str(error)})
-            for path in self._log_paths(context, cwd):
-                try:
-                    record['log_baseline'][path] = _fingerprint(path)
-                except FileNotFoundError:
-                    record['log_baseline'][path] = None
-                except OSError as error:
-                    record['log_baseline'][path] = {'error': str(error)}
-            (directory / 'console.log').touch(exist_ok=False)
-            self._write(record)
+            try:
+                for index, path in enumerate(self._log_paths(context, cwd)):
+                    try:
+                        self._copy_file(path, self._previous_log(sid, index))
+                        record['log_baseline'][path] = 'copied'
+                    except FileNotFoundError:
+                        record['log_baseline'][path] = 'missing' if not Path(path).exists() else 'unreadable'
+                    except OSError:
+                        record['log_baseline'][path] = 'unreadable'
+                (directory / 'console.log').touch(exist_ok=False)
+                self._write(record)
+            except BaseException:
+                self._discard_previous_logs(record)
+                raise
             return copy.deepcopy(record)
 
     def append(self, sid, line):
+        self.append_lines(sid, (line,))
+
+    def append_lines(self, sid, lines):
         with self._lock:
             if not (self._directory(sid) / 'session.json').is_file():
                 raise KeyError('会话不存在')
             with (self._directory(sid) / 'console.log').open('a', encoding='utf-8', newline='\n') as log:
-                log.write(str(line).rstrip('\r\n') + '\n')
-                log.flush()
+                log.writelines(str(line).rstrip('\r\n') + '\n' for line in lines)
 
-    def _archive_entry(self, record, source, kind, expected_sha256=None, **extra):
+    def _discard_previous_logs(self, record):
+        for index, state in enumerate(record.get('log_baseline', {}).values()):
+            if state == 'copied':
+                _cleanup_temporary(self._previous_log(record['sid'], index))
+
+    def _archive_entry(self, record, source, kind, expected=None, previous=None, **extra):
         source = Path(source)
-        token = hashlib.sha256(os.path.normcase(str(source)).encode('utf-8')).hexdigest()
-        # The source basename never participates in destination path construction.
-        destination = self._directory(record['sid']) / 'artifacts' / (token + source.suffix[:20])
+        files = record['archive']['files']
+        suffix = source.suffix.lower()
+        if not re.fullmatch(r'\.[a-z0-9]{1,19}', suffix):
+            suffix = ''
+        destination = self._directory(record['sid']) / 'artifacts' / f'{len(files) + 1}{suffix}'
         entry = dict(kind=kind, source=str(source), path=str(source), status='archived', **extra)
-        if expected_sha256:
-            entry['expected_sha256'] = expected_sha256
         try:
-            entry.update(self._copy_file(source, destination, expected_sha256))
-            entry['archive_path'] = str(destination)
+            if kind == 'artifact' and source.resolve() != source:
+                raise OSError('产物路径已变化或经过链接')
+            info = self._copy_file(source, destination, expected=expected, previous=previous)
+            if info is None:
+                return
+            entry.update(info, archive_path=str(destination))
+            if expected is not None:
+                entry['verified_copy'] = _archive_stamp(destination)
         except OSError as error:
+            if kind == 'engine_log' and isinstance(error, FileNotFoundError) and not source.exists():
+                return
             entry.update(status='unavailable', error=str(error))
             record['archive']['issues'].append({'path': str(source), 'message': str(error)})
-        record['archive']['files'].append(entry)
+        files.append(entry)
 
-    def finish(self, sid, status, exit_code, result, cancelled=False, internal_error=''):
+    def finish(self, sid, status, exit_code, result, cancelled=False, internal_error='', validated=None):
         with self._lock:
             record = self._read(sid)
             if record is None:
@@ -270,30 +322,26 @@ class RunHistory:
                 value = item.get('path') or item.get('rel')
                 if not value:
                     continue
-                source = self._source_path(value, base)
+                path = Path(value)
+                source = Path(os.path.abspath(path if path.is_absolute() else Path(base) / path))
                 key = os.path.normcase(str(source))
-                existing = candidates.setdefault(key, {'path': source})
-                if item.get('sha256'):
-                    existing['sha256'] = item['sha256']
-            for item in candidates.values():
-                self._archive_entry(record, item['path'], 'artifact', item.get('sha256'))
-            for value, earlier in record.get('log_baseline', {}).items():
-                try:
-                    current = _fingerprint(value)
-                except FileNotFoundError:
-                    continue
-                except OSError as error:
-                    record['archive']['issues'].append({'path': value, 'message': str(error)})
-                    continue
-                if earlier is None or (isinstance(earlier, dict) and earlier.get('sha256') and
-                                       earlier['sha256'] != current['sha256']):
-                    self._archive_entry(record, value, 'engine_log', current['sha256'],
-                                        attribution='new_during_run' if earlier is None else 'changed_during_run')
-                elif isinstance(earlier, dict) and earlier.get('error'):
-                    record['archive']['issues'].append({'path': value, 'message': '运行前日志不可读，无法确认本次来源'})
+                candidates.setdefault(key, source)
+            references = {os.path.normcase(str(path)): copy for path, copy in (validated or {}).items()}
+            for key, source in candidates.items():
+                self._archive_entry(record, source, 'artifact', expected=references.get(key))
+            for index, (value, earlier) in enumerate(record.get('log_baseline', {}).items()):
+                if earlier in ('missing', 'copied'):
+                    previous = self._previous_log(sid, index) if earlier == 'copied' else None
+                    self._archive_entry(record, value, 'engine_log', previous=previous,
+                                        attribution='changed_during_run' if previous else 'new_during_run')
+                elif Path(value).is_file():
+                    record['archive']['issues'].append({'path': value, 'message': '缺少运行前日志副本，无法确认本次来源'})
             if record['archive']['issues'] or record['snapshot_issues']:
                 record['archive']['status'] = 'incomplete'
-            self._write(record)
+            try:
+                self._write(record)
+            finally:
+                self._discard_previous_logs(record)
             return copy.deepcopy(record)
 
     def get(self, sid):
@@ -311,6 +359,7 @@ class RunHistory:
                 record['recovery_persisted'] = True
                 try:
                     self._write(record)
+                    self._discard_previous_logs(record)
                 except OSError as error:
                     record['recovery_persisted'] = False
                     record['internal_error'] += f'；中断状态保存失败：{error}'
@@ -318,8 +367,30 @@ class RunHistory:
                         'code': 'HISTORY_RECOVERY_SAVE_FAILED', 'message': str(error)})
             return copy.deepcopy(record)
 
+    def project_record(self, sid, project):
+        with self._lock:
+            directory = self._directory(sid)
+            if any(p.is_symlink() or getattr(p, 'is_junction', lambda: False)() for p in (directory,directory/'session.json')):
+                raise ValueError('运行历史不能经过链接')
+            record = self._read(sid)
+        recorded = (record or {}).get('context', {}).get('project')
+        requested = _project_path(project)
+        if requested is None or _project_path(recorded) != requested:
+            raise ValueError('当前项目没有该运行会话')
+        return record
+
+    def archived_schema(self, sid, project):
+        from confirmed_assembly import content
+        record = self.project_record(sid, project)
+        expected = self._directory(sid) / 'inputs' / 'schema.xml'
+        if not any(item.get('kind') == 'schema' and item.get('archive_path') == str(expected)
+                   for item in record.get('snapshots', [])):
+            return None
+        return content(expected, 2 * _CHUNK)
+
     def list(self, project='', limit=20, offset=0):
-        if not self.root.exists():
+        requested = _project_path(project)
+        if (project and requested is None) or not self.root.exists():
             return []
         records = []
         for directory in self.root.iterdir():
@@ -329,7 +400,7 @@ class RunHistory:
                 record = self.get(directory.name)
             except (OSError, ValueError):
                 continue
-            if record and (not project or record.get('context', {}).get('project') == project):
+            if record and (requested is None or _project_path(record['context'].get('project')) == requested):
                 records.append(record)
         records.sort(key=lambda item: (item.get('created_at', ''), str(item.get('sid', ''))), reverse=True)
         offset, limit = max(0, int(offset)), max(0, int(limit))
@@ -363,18 +434,27 @@ class RunHistory:
                 if archived.get('kind') != 'artifact':
                     continue
                 item = {'path': archived['source'], 'status': 'unconfirmed'}
-                # An archive checksum describes copy time. Only the checksum
-                # produced by validation can establish a historical match.
-                expected = archived.get('expected_sha256')
                 try:
-                    actual = _fingerprint(archived['source'])
-                    item.update(sha256=actual['sha256'], size=actual['size'])
-                    if expected:
-                        item['status'] = 'matched' if actual['sha256'] == expected else 'changed'
+                    item['size'] = Path(archived['source']).stat().st_size
                 except FileNotFoundError:
                     item['status'] = 'missing'
                 except OSError as error:
                     item['error'] = str(error)
+                else:
+                    if archived.get('verified_copy') and archived.get('archive_path'):
+                        try:
+                            archive = Path(archived['archive_path'])
+                            directory = self._directory(sid).resolve()
+                            if archive.resolve() != archive or not archive.is_relative_to(directory / 'artifacts'):
+                                raise OSError('归档文件位于会话产物目录之外')
+                            if _archive_stamp(archive) != archived['verified_copy']:
+                                raise OSError('归档文件自保存后已变化')
+                            equal = same_content(archived['source'], archive)
+                            if _archive_stamp(archive) != archived['verified_copy']:
+                                raise OSError('归档文件在比较期间发生变化')
+                            item['status'] = 'matched' if equal else 'changed'
+                        except OSError as error:
+                            item['error'] = str(error)
                 files.append(item)
         states = {item['status'] for item in files}
         status = ('missing' if 'missing' in states else 'changed' if 'changed' in states else

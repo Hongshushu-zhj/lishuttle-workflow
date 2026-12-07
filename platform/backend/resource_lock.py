@@ -4,8 +4,8 @@ Lock files are stable identities, never occupancy markers: only the operating
 system byte/file lock decides ownership, including after a process is killed.
 """
 
+import base64
 import errno
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ import tempfile
 import time
 
 
-DEFAULT_LOCK_DIR = Path(tempfile.gettempdir()) / 'lishuttle-resource-locks-v1'
+DEFAULT_LOCK_DIR = Path(tempfile.gettempdir()) / 'lishuttle-resource-locks-v2'
 OWNER_FIELDS = ('label', 'project', 'bin_dir', 'out_dir', 'operation', 'phase', 'sid')
 
 
@@ -28,6 +28,19 @@ class ResourceBusy(RuntimeError):
 
 def normalize_resource(resource):
     return os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(os.fspath(resource)))))
+
+
+def _lock_path(directory, resource):
+    # Reversible encoding keeps distinct normalized paths distinct even on
+    # case-insensitive filesystems. The fixed leaf separates prefix paths.
+    encoded = base64.b32encode(os.fsencode(resource)).decode('ascii').rstrip('=').lower()
+    if os.name == 'nt':
+        absolute = os.path.abspath(directory)
+        if not absolute.startswith('\\\\?\\'):
+            absolute = ('\\\\?\\UNC\\' + absolute[2:] if absolute.startswith('\\\\')
+                        else '\\\\?\\' + absolute)
+        directory = Path(absolute)
+    return directory.joinpath(*(encoded[i:i + 100] for i in range(0, len(encoded), 100)), 'resource.lock')
 
 
 def _lock(stream):
@@ -80,8 +93,8 @@ class ResourceLease:
         self.lock_dir.mkdir(parents=True, exist_ok=True)
         try:
             for resource in self.resources:
-                name = hashlib.sha256(resource.encode('utf-8')).hexdigest() + '.lock'
-                path = self.lock_dir / name
+                path = _lock_path(self.lock_dir, resource)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), 'r+b', buffering=0)
                 try:
                     # Windows supports a byte lock past EOF, so acquire before

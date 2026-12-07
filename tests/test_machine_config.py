@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'platform/backend'))
-from project_config import ProjectStore, project_id, write_snapshot, load_local
+from project_config import ProjectStore, write_snapshot, load_local
 import core
 from server import Api
 
@@ -46,7 +46,7 @@ class MachineConfigTests(unittest.TestCase):
         a, b = self.store._blank(self.a), self.store._blank(self.b)
         a['values'].update(self.tools)
         b['values'].update({key:'other-machine' for key in self.tools})
-        old = dict(version=1,active=project_id(self.a),profiles={project_id(self.a):a,project_id(self.b):b})
+        old = dict(version=1,active='existing-a',profiles={'existing-a':a,'existing-b':b})
         self.store.file.write_text(json.dumps(old))
         self.assertEqual(self.store.load()['CMAKE'], self.tools['CMAKE'])
         self.assertEqual(self.store.select(self.b)['CMAKE'], self.tools['CMAKE'])

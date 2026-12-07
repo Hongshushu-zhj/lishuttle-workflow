@@ -93,5 +93,12 @@ vm.runInContext(`
   vm.runInContext('renderTasks([])', context);
   assert.equal(element('engineering-path').disabled, true);
   assert.equal(element('csv-path').value, '');
+  assert.deepEqual([...vm.runInContext('csvRange(50000, 25000*28, 280)',context)], [24990,25020]);
+  for (const v of ['181','-181','','1e999','0x10','NaN']) {
+    assert.ok(vm.runInContext(`csvValueError({label:'经度',low:-180,high:180},${JSON.stringify(v)})`,context));
+  }
+  for (const v of ['180','-180','0','1e2']) {
+    assert.equal(vm.runInContext(`csvValueError({label:'经度',low:-180,high:180},${JSON.stringify(v)})`,context),'');
+  }
   console.log('PASS: engineering sync, existing XML selection, preview before copy, token, height/resource protection, rescan reset');
 })().catch(err => { console.error(err); process.exitCode = 1; });

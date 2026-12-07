@@ -161,7 +161,7 @@ def prune_text(text, schemas, current_dir=None):
     return text
 
 
-def sync_launch(project_env, schema_name, func, task_id, city_kind, available, previous_schema=''):
+def sync_launch(project_env, schema_name, func, task_id, city_kind, available, previous_schema='', plan=None):
     """Merge only names reserved by the platform; atomic write with one backup."""
     project = Path(project_env['PROJECT_DIR'])
     target = project / '.vs/launch.vs.json'
@@ -179,7 +179,7 @@ def sync_launch(project_env, schema_name, func, task_id, city_kind, available, p
         program=f'{current_dir}/{exe}', currentDir=current_dir,
         args=['-f', function, '-t', str(task_id), '-c', schema_name],
     ) for function in functions]
-    original = target.read_bytes() if target.exists() else None
+    original = plan.read(target) if plan is not None else (target.read_bytes() if target.exists() else None)
     text = original.decode('utf-8-sig') if original is not None else (
         '{\n  "version": "0.2.1",\n  "defaults": {},\n  "configurations": []\n}\n')
     # Updating one task also removes no-longer-supported functions for that task.
@@ -194,7 +194,9 @@ def sync_launch(project_env, schema_name, func, task_id, city_kind, available, p
     if original is not None and original.startswith(b'\xef\xbb\xbf'):
         encoded = b'\xef\xbb\xbf' + encoded
     changed = encoded != original
-    if changed:
+    if plan is not None:
+        plan.write(target, encoded, '同步 Visual Studio 启动项：' + '、'.join(e['name'] for e in entries), backup=True)
+    elif changed:
         target.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(prefix='launch-', suffix='.tmp', dir=target.parent)
         try:

@@ -113,5 +113,66 @@ class EditorIntegrityTests(unittest.TestCase):
         self.assertNotEqual(result['revision'], core.file_revision(self.csv))
 
 
+class CsvEditTests(unittest.TestCase):
+    def test_validate_preserve_records_and_timestamp_backups(self):
+        from edit_versions import save
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'cells.csv'
+            original = '"小区ID",经度\r\n"Cell ID",Longitude\r\n"甲\r\n站",119\n乙,120'.encode('gb18030')
+            path.write_bytes(original)
+            grid = core.read_csv_grid(path, edit_project='A')
+            with self.assertRaisesRegex(ValueError, '经度'):
+                save('A', dict(grid['edit'], column='Longitude', value='181'))
+            self.assertEqual(path.read_bytes(), original)
+            rows = [grid['rows'][0], ['乙','121']]
+            first = save('A', dict(grid['edit'],rows=rows))
+            after = path.read_bytes()
+            self.assertEqual(after, original[:-3]+b'121')
+            save('A', dict(first['edit'],column='Longitude',value='180'))
+            backups = list((path.parent/'.lishuttle-history').glob('cells.csv.*.bak'))
+            self.assertCountEqual([p.read_bytes() for p in backups],[original,after])
+            self.assertFalse(path.read_bytes().endswith(b'\n'))
+
+    def test_legacy_grid_and_column_preserve_records_and_validate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'cells.csv'
+            raw = b'Cell ID,Latitude\r\n"a",-90\nb,0'; path.write_bytes(raw)
+            grid = core.read_csv_grid(path,edit_project='A'); grid['original'] = raw
+            with patch.object(core,'read_csv_grid',return_value=grid), patch.object(core,'atomic_write') as publish:
+                with self.assertRaisesRegex(ValueError,'纬度'):
+                    core.set_csv_column(path,'Latitude','91')
+                publish.assert_not_called()
+                self.assertFalse(core.save_csv_grid(path,['Cell ID','x'],[],grid['rows'],header_rows=[['Cell ID','x']])[0])
+                self.assertTrue(core.save_csv_grid(path,grid['header_zh'],[],[['a','-90'],['b','45']],header_rows=grid['header_rows'])[0])
+                self.assertEqual(publish.call_args.args[1],raw[:-1]+b'45')
+                self.assertTrue(core.set_csv_column(path,'Latitude','-90')[0])
+                self.assertEqual(publish.call_args.args[1],raw[:-1]+b'-90')
+
+    def test_disk_readonly_and_bom(self):
+        from edit_versions import save
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'cells.csv'
+            original = 'Cell ID,Latitude\r\n\r\n"中",20'.encode('utf-8-sig'); path.write_bytes(original)
+            grid = core.read_csv_grid(path,edit_project='A')
+            request = dict(grid['edit'], changes=[dict(row=1,column=1,value='-90')])
+            path.chmod(0o444)
+            try:
+                self.assertFalse(core.read_csv_grid(path,edit_project='A')['editable'])
+                with self.assertRaisesRegex(ValueError,'只读'): save('A',request)
+                self.assertEqual(path.read_bytes(),original)
+            finally: path.chmod(0o666)
+            self.assertTrue(save('A',request)['ok'])
+            self.assertEqual(path.read_bytes(),'Cell ID,Latitude\r\n\r\n中,-90'.encode('utf-8-sig'))
+
+    def test_backup_failure_leaves_original_and_draft_reusable(self):
+        from edit_versions import save
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'cells.csv'; original=b'Cell ID,Latitude\na,20\n'; path.write_bytes(original)
+            grid = core.read_csv_grid(path,edit_project='A'); request=dict(grid['edit'],column='Latitude',value='90')
+            blocked = path.parent/'.lishuttle-history'; blocked.write_text('occupied')
+            with self.assertRaises(OSError): save('A',request)
+            self.assertEqual(path.read_bytes(),original)
+            blocked.unlink(); self.assertTrue(save('A',request)['ok'])
+
 if __name__ == '__main__':
     unittest.main()

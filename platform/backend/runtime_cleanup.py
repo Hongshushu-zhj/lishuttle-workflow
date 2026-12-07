@@ -82,8 +82,9 @@ def cleanup_plan(env, jobs_dir, workflow_root, keep_schema=''):
                            and canonical(metadata.get('PLATFORM_PROJECT_DIR', '')) == canonical(project)
                            and metadata.get('PLATFORM_BUILD_SUBDIR', '').replace('\\', '/').rstrip('/')
                            == env['BUILD_SUBDIR'].replace('\\', '/').rstrip('/')
-                           and metadata.get('PLATFORM_JOB_SCOPE') == 'build-v1'
-                           and job.parent.name == build_scope(env))
+                           and ((metadata.get('PLATFORM_JOB_SCOPE') == 'build-v2' and env.get('PROJECT_PROFILE_ID')
+                                 and job.parent == jobs_dir / env['PROJECT_PROFILE_ID'] / 'build-v2' / env['BUILD_SUBDIR'])
+                                or (metadata.get('PLATFORM_JOB_SCOPE') == 'build-v1' and job.parent.name == build_scope(env))))
             records.append(dict(xml=xml, manifest=mp, job=job, archive_job=archive_job))
         except (ValueError, OSError, TypeError, AttributeError):
             skipped.append(mp.name)

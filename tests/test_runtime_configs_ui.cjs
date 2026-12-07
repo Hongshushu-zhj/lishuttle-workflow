@@ -155,10 +155,12 @@ test('project A to B to A restores each project XML without retaining a verdict 
   }
 });
 
-test('Debug to Release to Debug scopes restore same filenames independently',async()=>{
-  const f=fixture();f.c.fetch=()=>{};f.run(`S.profileId='A';S.configTouched=new Set();`);
+test('Debug to Release to Debug checks the restored XML for each saved preset change',async()=>{
+  const f=fixture(), checks=[]; let timer;
+  f.c.setTimeout=(fn,ms)=>{if(ms===400)timer=fn};f.c.fetch=()=>{};f.run(`S.profileId='A';S.configTouched=new Set();`);
   f.c.respond=async(name,body)=>{
     const mode=f.run('S.projectConfig.PRESET');
+    if(name==='preflight'){checks.push([mode,body.task_id]); return {ok:true,issues:[]};}
     if(name==='runtime_configs')return {scope:mode,configs:[f.config],selected:{schema:'saved.xml',revision:'r1',func:'pred',task_id:mode==='debug'?'3':'8'}};
     if(name==='activate_runtime_config')return {...f.activated,job:{...f.activated.job,name:body.scope,taskId:body.task_id}};
     return {groups:[],values:{}};};
@@ -166,7 +168,9 @@ test('Debug to Release to Debug scopes restore same filenames independently',asy
     f.c.build={build_values:{PRESET:mode,BUILD_SUBDIR:'build/'+mode},build_workflow:{built:true}};
     f.run(`S.projectDraft={...S.projectConfig,PRESET:build.build_values.PRESET};applyBuildStatus(build)`);await f.run('S.runtimeRestorePromise');
     assert.equal(f.run('S.job.name'),mode);assert.equal(f.run('S.job.taskId'),mode==='debug'?'3':'8');
+    if(timer){timer(); timer=null; await new Promise(resolve=>setImmediate(resolve));}
   }
+  assert.deepEqual(checks,[['release','8'],['debug','3']]);
 });
 
 test('restoration deferred by an active runtime resumes after it becomes idle',async()=>{
@@ -212,6 +216,29 @@ test('late import previews and failed imports preserve the current source and de
   await f.run('previewRuntimeImport()');await f.run('importRuntimeConfig()');
   assert.equal(f.el('runtime-import-source').value,'/external/a.xml');assert.equal(f.el('runtime-import-name').value,'b.xml');assert.equal(f.run('S.job'),null);
 });
+
+for (const mode of ['existing','import']) {
+  test(`${mode} assembly retries with the same request number after losing a response`, async()=>{
+    const f=fixture(); const commits=[]; let previews=0;
+    f.run(`S.confirmedAssembly=true;S.runtimeCatalog.configs=[config]`);
+    f.el('runtime-import-source').value='/external/a.xml';f.el('runtime-import-name').value='saved.xml';
+    f.c.respond=async(name,body)=>{
+      if(name==='preview_assembly') { previews++; return {preview_id:'runtime-preview',files:[]}; }
+      if(name==='commit_assembly') {
+        commits.push(body);
+        if(commits.length===1) throw Error('连接中断');
+        return f.activated;
+      }
+      if(name==='runtime_configs') return {scope:'A-debug',configs:[f.config]};
+      return {};
+    };
+    const submit=mode==='existing' ? "activateRuntimeConfig('saved.xml')" : 'importRuntimeConfig()';
+    await f.run(mode==='existing' ? submit : 'previewRuntimeImport()');
+    await f.run(submit); await f.run(submit);
+    assert.equal(previews,1); assert.equal(commits.length,2); assert.ok(commits[0].request_id);
+    assert.deepEqual(commits[1],commits[0]); assert.equal(f.run('S.job.schema'),'saved.xml');
+  });
+}
 
 test('import completion warns when the selection could not be remembered',async()=>{
   const f=fixture();f.el('runtime-import-source').value='/external/a.xml';f.el('runtime-import-name').value='saved.xml';

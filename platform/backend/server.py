@@ -12,9 +12,13 @@ lishuttle 本地平台 Web 服务。
 接口全部是 /api/* 的 JSON；页面在 / 。
 """
 
+from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import re
+import select
+import time
 import sys
 import threading
 import webbrowser
@@ -27,8 +31,15 @@ PLATFORM = os.path.dirname(HERE)                       # platform/
 ROOT = os.path.dirname(PLATFORM)                       # 工作流根目录
 sys.path.insert(0, HERE)
 
+import confirmed_assembly
 import core  # noqa: E402
 from run_guard import RuntimeBusy
+from run_files import checked_schema_bytes
+from build_chain import BuildChain, diagnostics
+
+BUILD_CHAIN = BuildChain()
+EVENT_SLOTS = threading.BoundedSemaphore(8)
+EVENT_HEARTBEAT = 10.0
 
 STATIC = os.path.join(PLATFORM, "frontend")
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -37,6 +48,7 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
 
 
 PROJECT_LOCK = threading.RLock()
+LAST_RUNTIME_SCOPE = None
 
 
 def runtime_operation(fn):
@@ -44,7 +56,7 @@ def runtime_operation(fn):
     @wraps(fn)
     def wrapped(payload):
         try:
-            labels = {'run':'运行', 'toolkit':'工具任务', 'render':'装配', 'select_project':'切换项目',
+            labels = {'run':'运行', 'toolkit':'工具任务', 'render':'装配', '_commit_assembly':'确认装配', 'select_project':'切换项目',
                       'csv_save':'保存工参', 'csv_column':'修改工参', 'param_write':'修改参数',
                       'param_default':'恢复参数', 'cleanup_configs':'清理配置',
                       'enable_indoor_building_export':'启用室内建筑导出',
@@ -99,6 +111,38 @@ def editor_error(error):
     return dict(ok=False, code='FILE_CONFLICT' if conflict else 'SAVE_FAILED', error=message, message=message)
 
 
+@project_operation
+def preflight_environment(_):
+    return core.load_env()
+
+
+_COMPARE_CONFIG = ('PRESET','BUILD_SUBDIR','EXE_NAME','MAP_ROOT','GONGCAN_ROOT','OUT_ROOT','CONFIG_SRC','DLL_SRC','DT_ROOT')
+
+
+def _rerun_key(env, sid, schema, func, task_id):
+    return ('history-rerun', env.get('PROJECT_DIR'), sid, schema, func, task_id,
+            *(env.get(name) for name in _COMPARE_CONFIG))
+
+
+def _history_sid(value):
+    if isinstance(value, bool) or not str(value).isascii() or not str(value).isdecimal() or len(str(value)) > 20:
+        raise ValueError('无效的运行会话编号')
+    return int(value)
+
+
+@contextmanager
+def _guard_rerun(plan, context, origin):
+    path = Path(context['schema_path']).absolute()
+    raw = plan.original.get(path)
+    try:
+        if not raw or checked_schema_bytes(context) != raw or confirmed_assembly.content(path, 2 * 1024 * 1024) != raw:
+            raise ValueError('当前运行 XML 已变化')
+    except (ValueError, OSError) as exc:
+        raise confirmed_assembly.Stale(f'{exc}，请重新比较') from exc
+    context['rerun_of'] = origin
+    yield
+
+
 class Api:
     """路由表：method + path 前缀 → 处理函数。"""
 
@@ -109,7 +153,15 @@ class Api:
         try:
             env = core.load_env()
             listing = list_runtime_configs(env)
-            listing['selected'] = Api._runtime_selection(env, listing['scope'])
+            global LAST_RUNTIME_SCOPE
+            LAST_RUNTIME_SCOPE = (Api._assembly_key(env), listing['scope'])
+            selected = Api._runtime_selection(env, listing['scope'])
+            if selected and selected['revision']:
+                from observed_files import observed_bytes
+                entry = next((item for item in listing['configs'] if item['schema'] == selected['schema']), None)
+                if not entry or observed_bytes(entry['file'], selected['revision']) is None:
+                    selected = dict(selected, revision='')
+            listing['selected'] = selected
             return listing
         except (ValueError, OSError) as exc:
             return {'error': str(exc)}
@@ -148,15 +200,29 @@ class Api:
 
     @staticmethod
     def _loaded_runtime(description, func, task_id):
+        from observed_files import observed_bytes
+        raw = observed_bytes(description['file'], description['revision'])
+        if raw is None:
+            raise core.FileConflict('运行 XML 版本已失效，请刷新列表后重新选择')
         return dict(ok=True, job=dict(schema=description['schema'], name=description['runtime_name'],
             func=func, taskId=str(task_id), outDir=description['out_dir'], mode='existing'),
-            revision=description['revision'], inputs=core.schema_inputs(description['schema']),
+            revision=description['revision'], inputs=core.schema_inputs(description['schema'], core.parse_document(raw)),
             validation_required=True, warnings=description.get('warnings', []))
 
     @staticmethod
     @runtime_operation
     @project_operation
     def activate_runtime_config(body):
+        if 'preview_id' in body: return Api._apply_assembly(body,'existing')
+        if body.get('edit_id'):
+            from edit_versions import current_xml
+            try:
+                env=core.load_env(); key=Api._assembly_key(env); schema=body['schema']
+                if LAST_RUNTIME_SCOPE != (key,body.get('scope')): raise ValueError('请刷新当前项目的运行配置列表')
+                doc=current_xml(key,body['edit_id'],core.schema_path(schema)); func,task_id=Api._runtime_execution(body)
+                core.ProjectStore(core.ENV_FILE).runtime_selection(body['scope'],dict(schema=schema,revision='',func=func,task_id=task_id))
+                return dict(ok=True,revision='',inputs=core.schema_inputs(schema,doc))
+            except (ValueError,OSError,KeyError) as exc: return editor_error(exc)
         from runtime_configs import describe_runtime_config
         invalid = revision_required(body, 'revision')
         if invalid:
@@ -193,6 +259,7 @@ class Api:
     @runtime_operation
     @project_operation
     def import_runtime_config(body):
+        if 'preview_id' in body: return Api._apply_assembly(body,'import')
         from runtime_configs import import_runtime_config
         try:
             env = core.load_env()
@@ -229,7 +296,7 @@ class Api:
         tasks, gongcan_root = core.scan_tasks()
         env = core.load_env()
         funcs = core.ordered_functions() if current_project else []
-        return {"projects": projects, "project": current_project,
+        return {"assembly_preview_version": 2, "projects": projects, "project": current_project,
                 "map_root": map_root, "cities": cities,
                 "gongcan_root": gongcan_root, "tasks": tasks,
                 "out_root": env.get("OUT_ROOT", ""), "preset": env.get("PRESET", ""),
@@ -442,6 +509,7 @@ class Api:
     @project_operation
     def render(body):
         """装配并渲染：写 web-*.env → 调渲染脚本 → 可选复制共用文件。"""
+        if 'preview_id' in body: return Api._apply_assembly(body,'sample')
         env = core.load_env()
         if env.get('PROJECT_PROFILE_ID'):
             issues = core.required_issues(env, 'render')
@@ -566,6 +634,71 @@ class Api:
         return result
 
     @staticmethod
+    def _assembly_key(env):
+        return json.dumps(env, ensure_ascii=False, sort_keys=True)
+
+    @staticmethod
+    @project_operation
+    def preview_assembly(body):
+        try:
+            env = core.load_env(); func, task_id = Api._runtime_execution(body)
+            plan, report, result = confirmed_assembly.prepare(env,body,func,task_id)
+            ticket = confirmed_assembly.issue(Api._assembly_key(env), plan, (body,result))
+            return dict(report, preview_id=ticket, files=plan.rows)
+        except (OSError, ValueError, KeyError, SystemExit) as exc:
+            return dict(ok=False, error=str(exc))
+
+    @staticmethod
+    def commit_assembly(body):
+        invalid = dict(ok=False, code='INVALID_ASSEMBLY_REQUEST', error='装配请求编号或预览编号无效')
+        if not isinstance(body, dict):
+            return invalid
+        if 'request_id' not in body:
+            return Api._commit_assembly(body)
+        request_id, preview_id = body['request_id'], body.get('preview_id')
+        if not all(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', value)
+                   for value in (request_id, preview_id)):
+            return invalid
+        signature = json.dumps(body, sort_keys=True, ensure_ascii=False)
+        if len(signature) > 8192:
+            return invalid
+        project = core.load_env().get('PROJECT_DIR', '').replace('\\', '/')
+        if not project or (body.get('_project') and body['_project'] != project):
+            return dict(ok=False, code='INPUT_CHANGED', error='当前项目已变化，请刷新后重试')
+        scope = os.path.normcase(os.path.realpath(project))
+        return confirmed_assembly.submit(scope, request_id, signature,
+                                         lambda: Api._commit_assembly(dict(body, _project=project)))
+
+    @staticmethod
+    @runtime_operation
+    @project_operation
+    def _commit_assembly(body):
+        return Api._apply_assembly(body)
+
+    @staticmethod
+    def _apply_assembly(body, mode=None):
+        try:
+            env = core.load_env(); key = Api._assembly_key(env)
+            plan, (request, result) = confirmed_assembly.consume(body.get('preview_id'),key)
+            if mode and request.get('source_mode','sample') != mode: raise confirmed_assembly.Stale('装配来源与预览不一致')
+            func, task_id = Api._runtime_execution(request)
+            fresh, _, _ = confirmed_assembly.prepare(env,request,func,task_id)
+            if fresh.rows != plan.rows or fresh.original != plan.original or fresh.writes != plan.writes:
+                raise confirmed_assembly.Stale('装配来源或目标已变化，请重新预览')
+            plan.apply()
+        except confirmed_assembly.RecoveryRequired as exc:
+            return dict(ok=False, assembly_status='recovery_required', error=str(exc), recovery_files=exc.files)
+        except (ValueError, OSError, KeyError, SystemExit) as exc:
+            return dict(ok=False, assembly_status='not_applied', code='PREVIEW_STALE', error=str(exc))
+        schema = result.get('schema_name') or result['job']['schema']
+        if LAST_RUNTIME_SCOPE and LAST_RUNTIME_SCOPE[0] == key:
+            try:
+                core.ProjectStore(core.ENV_FILE).runtime_selection(LAST_RUNTIME_SCOPE[1],
+                    dict(schema=schema, revision='', func=result.get('func',func), task_id=task_id))
+            except (OSError,ValueError) as exc: result['selection_warning'] = str(exc)
+        return result
+
+    @staticmethod
     def preview_render(body):
         return Api.render(dict(body, use_existing_schema=True, preview_only=True))
 
@@ -610,7 +743,9 @@ class Api:
             return invalid
         from indoor_building_export import enable
         try:
-            return dict(enable(core.load_env(), body['revision']), ok=True)
+            env = core.load_env()
+            result = enable(env, body['revision'])
+            return dict(result, ok=True, build_status=core.cmake_model.inspect_build(env))
         except (ValueError, OSError) as exc:
             return editor_error(exc)
 
@@ -621,7 +756,8 @@ class Api:
         func = query.get("func", [""])[0]
         show_all = query.get("all", ["1"])[0] == "1"
         try:
-            path, document = core.read_schema_document(schema)
+            args = (Api._assembly_key(core.load_env()),) if query.get('edit') == ['1'] else ()
+            path, document = core.read_schema_document(schema,*args)
         except (ValueError, OSError) as exc:
             return {'error':str(exc)}
         if document is None:
@@ -634,10 +770,10 @@ class Api:
         if func == 'predindoor':
             from indoor_building_export import inspect
             extra['indoor_building_export'] = inspect(core.load_env())
-        return {**catalog, **extra, "file": path, "schema_name": document['name'], "values": document['values'],
+        return {**catalog, **extra, **({'edit':document['edit']} if 'edit' in document else {}), "file": path, "schema_name": document['name'], "values": document['values'],
                 "revision": document['revision'],
                 "inputs": core.schema_inputs(schema, document),
-                "param_sources": {'DefaultCalcRadius': core.radius_source(schema)},
+                "param_sources": {'DefaultCalcRadius': (core.radius_source(schema,args[0],(path,document)) if args else core.radius_source(schema))},
                 "thirdpart_defaults": core.thirdpart_defaults(document['values'])}
 
     @staticmethod
@@ -659,6 +795,7 @@ class Api:
             default = core.thirdpart_defaults(document['values']).get(tag)
             if not default or not default['available']:
                 return {'ok': False, 'message': (default or {}).get('reason', '当前项目样例没有此参数的默认值')}
+            core.check_default_preview(body, default)
             result = core.write_schema_param(body.get('schema', ''), tag, default['value'],
                 expected_revision=body['revision'], return_revision=True)
             response = dict(ok=result[0], message=result[1], value=default['value'], source=default['source'])
@@ -699,10 +836,32 @@ class Api:
     def csv_get(query):
         try:
             path = query.get('path', [''])[0]
-            context = core.csv_editor_context(path, query.get('schema', [''])[0])
+            schema = query.get('schema',[''])[0]; document = None
+            if schema and query.get('edit') == ['1']:
+                document = core.parse_document(Path(core.schema_path(schema)).read_bytes())
+            context = core.csv_editor_context(path,schema,document) if document is not None else core.csv_editor_context(path,schema)
+            if query.get('edit') == ['1']:
+                env = core.load_env(); schema = query.get('schema',[''])[0]
+                root = env.get('GONGCAN_ROOT'); actual = os.path.normcase(os.path.realpath(path))
+                allowed = root and Path(actual).is_relative_to(os.path.normcase(os.path.realpath(root)))
+                if not allowed and schema:
+                    selected = core.schema_inputs(schema,document).get('engineering_file')
+                    allowed = selected and os.path.normcase(os.path.realpath(selected)) == actual
+                if not allowed: return dict(error='只能编辑当前工参目录或运行 XML 明确选择的 CSV')
+                context['edit_project'] = Api._assembly_key(env)
             return core.read_csv_grid(path, **context)
         except (ValueError, OSError) as exc:
             return dict(error=str(exc))
+
+    @staticmethod
+    @runtime_operation
+    @project_operation
+    def save_edit(body):
+        from edit_versions import save
+        try: return save(Api._assembly_key(core.load_env()),body)
+        except confirmed_assembly.RecoveryRequired as exc:
+            return dict(ok=False,error=str(exc),recovery_files=exc.files)
+        except (OSError,ValueError,TypeError) as exc: return editor_error(exc)
 
     @staticmethod
     @runtime_operation
@@ -751,23 +910,47 @@ class Api:
         func = body.get("func", "pl")
         task_id = str(body.get("task_id", "1"))
         try:
-            sid, exe = core.start_lishuttle(schema, func, task_id)
+            if 'history_sid' in body or 'rerun_id' in body:
+                try:
+                    original = _history_sid(body.get('history_sid'))
+                    plan, _ = confirmed_assembly.consume(body.get('rerun_id'), _rerun_key(core.load_env(), original, schema, func, task_id))
+                except ValueError:
+                    raise confirmed_assembly.Stale('重跑确认已失效，请重新比较') from None
+                sid, exe = core.start_lishuttle(schema, func, task_id, launch_guard=lambda context:_guard_rerun(plan,context,original))
+            else:
+                sid, exe = core.start_lishuttle(schema, func, task_id)
         except core.PreflightRejected as exc:
             return {'error': str(exc), 'code': 'PREFLIGHT_FAILED', 'preflight': exc.report,
                     'issues': exc.report['issues']}
+        except confirmed_assembly.Stale as exc:
+            return dict(error=str(exc),code='RERUN_CHANGED')
         if sid is None:
             return {"error": exe}
         return {"sid": sid, "exe": exe, 'runtime': core.RUNTIME.snapshot(),
                 'context': core.RUNNER.output(sid, 0).get('context', {})}
 
     @staticmethod
-    @project_operation
     def preflight(body):
-        return core.check_run(body.get('schema', ''), body.get('func', 'pl'), str(body.get('task_id', '1')))
+        env = preflight_environment(body)
+        if env.get('error'):
+            return env
+        token = core.PROJECT_CONTEXT.set(env)
+        try:
+            args = (body.get('schema', ''), body.get('func', 'pl'), str(body.get('task_id', '1')))
+            if body.get('editor') is True:
+                return core.check_run(*args, editor=True)
+            return core.check_run(*args)
+        finally:
+            core.PROJECT_CONTEXT.reset(token)
 
     @staticmethod
     def runtime_state(_):
-        return core.runtime_state()
+        state = core.runtime_state()
+        active = BUILD_CHAIN.active_sessions()
+        if active and not state.get('external') and (not state['busy'] or state.get('sid') in (None, active['build_sid'], active['run_sid'])):
+            return {**state, **active, 'busy':True, 'sid':state.get('sid') or active['run_sid'] or active['build_sid'],
+                    'phase':state.get('phase') if state.get('sid') else active['phase']}
+        return state
 
     @staticmethod
     @runtime_operation
@@ -800,7 +983,10 @@ class Api:
         sid = int(query.get("sid", ["0"])[0])
         since = int(query.get("since", ["0"])[0])
         limit = max(1, min(5000, int(query.get('limit', ['500'])[0])))
-        return core.RUNNER.output(sid, since, limit=limit)
+        page = core.RUNNER.output(sid, since, limit=limit)
+        if (page.get('context') or {}).get('operation') == 'build':
+            page['diagnostics'] = diagnostics(page['lines'], max(0, since))
+        return page
 
     @staticmethod
     @project_operation
@@ -809,13 +995,70 @@ class Api:
             limit=query.get('limit', ['20'])[0], offset=query.get('offset', ['0'])[0])
 
     @staticmethod
+    @project_operation
+    def history_compare(body):
+        from run_history import compare_xml
+        try:
+            env = core.load_env()
+            sid = _history_sid(body.get('sid'))
+            schema, func, task_id = (body.get(key) for key in ('schema','func','task_id'))
+            if not all(isinstance(value,str) and value for value in (schema, func, task_id)):
+                raise ValueError('请先选择已保存的当前任务')
+            if not core.RUNNER.history:
+                raise ValueError('没有可用的运行历史')
+            record = core.RUNNER.history.project_record(sid,env.get('PROJECT_DIR'))
+            context = record['context']
+            if not context.get('schema_name') or not context.get('func'):
+                raise ValueError('此记录未关联仿真任务')
+            plan = confirmed_assembly.Plan()
+            current = Path(core.schema_path(schema)).absolute()
+            raw = confirmed_assembly.content(current, 2 * 1024 * 1024)
+            if not raw:
+                raise ValueError('当前运行 XML 不存在，请重新加载')
+            plan.read(current)
+            if plan.original[current] != raw:
+                raise ValueError('读取期间当前运行 XML 已变化，请重新比较')
+            archived = core.RUNNER.history.archived_schema(sid,env.get('PROJECT_DIR'))
+            config = context.get('project_config') or {}
+            fields = [('运行 XML',context.get('schema_name'),schema), ('功能',context.get('func'),func), ('任务编号',context.get('task_id'),task_id)]
+            fields.extend((name,config.get(name),env.get(name)) for name in _COMPARE_CONFIG)
+            changes = [dict(field=name,old=old,current=value) for name,old,value in fields if old != value]
+            result = dict(ok=True,sid=sid,changes=changes,archive_available=archived is not None,
+                          parameters=compare_xml(archived or raw,raw))
+            result['rerun_id'] = confirmed_assembly.issue(_rerun_key(env,sid,schema,func,task_id),plan,None)
+            return result
+        except (ValueError, OSError) as exc:
+            return dict(ok=False,error=str(exc))
+
+    @staticmethod
+    @project_operation
+    def open_result_directory(body):
+        try:
+            if 'sid' in body:
+                path = core.session_directory(_history_sid(body['sid']),core.load_env().get('PROJECT_DIR'),body.get('kind'))
+            elif body.get('kind') == 'results':
+                directory = core.job_result_directory(body.get('job',''), body.get('schema',''))
+                path = core.local_result_directory(directory)
+            else:
+                raise ValueError('请选择当前项目的运行记录')
+            if sys.platform != 'win32':
+                raise ValueError('当前系统不支持打开本地目录')
+            os.startfile(str(path))
+            return dict(ok=True)
+        except (ValueError, OSError, TypeError) as exc:
+            return dict(ok=False,error=str(exc))
+
+    @staticmethod
     def stop(body):
-        return {"stopped": core.RUNNER.stop(int(body.get("sid", "0")))}
+        return {"stopped": BUILD_CHAIN.stop_session(int(body.get("sid", "0")))}
 
     @staticmethod
     def results(query):
         if query.get('sid'):
-            return core.session_results(int(query['sid'][0]))
+            try:
+                return core.session_results(_history_sid(query['sid'][0]), project=core.load_env().get('PROJECT_DIR', ''))
+            except (ValueError, OSError) as exc:
+                return dict(error=str(exc))
         return Api.job_results(query)
 
     @staticmethod
@@ -828,15 +1071,32 @@ class Api:
             return {'error': str(exc)}
 
     @staticmethod
+    @project_operation
     def open_folder(body):
-        path = body.get("path", "")
-        if os.path.isdir(path) and sys.platform == "win32":
-            os.startfile(path)  # noqa: S606
-            return {"ok": True}
-        return {"error": f"目录不存在：{path}"}
+        # Older clients send the displayed path; accept only recognized project directories.
+        try:
+            env = core.load_env()
+            path = core.local_result_directory(body.get('path',''))
+            root = env.get('OUT_ROOT')
+            if root and path.parent == Path(root).resolve() and core.job_result_directory(path.name).resolve() == path:
+                return Api.open_result_directory.__wrapped__({'kind':'results','job':path.name})
+            if core.RUNNER.history and env.get('PROJECT_DIR'):
+                for record in core.RUNNER.history.list(project=env['PROJECT_DIR'],limit=1000000):
+                    context = record['context']
+                    candidates = (('archive',core.RUNNER.history.root / str(record['sid'])),
+                                  ('results',Path(context.get('pred_dir') or context.get('out_dir') or '')))
+                    for kind,target in candidates:
+                        if path == target:
+                            return Api.open_result_directory.__wrapped__({'kind':kind,'sid':record['sid']})
+            raise ValueError('请选择当前项目的会话结果或任务目录')
+        except (OSError, ValueError, TypeError) as exc:
+            return dict(ok=False,error=str(exc))
 
 
 ROUTES = {
+    ("POST", "build_and_run"): BUILD_CHAIN.submit,
+    ("GET", "build_and_run_status"): lambda q: BUILD_CHAIN.status(q.get('operation_id', [''])[0]),
+    ("POST", "cancel_build_and_run"): lambda b: BUILD_CHAIN.cancel(b.get('operation_id', '')),
     ("GET", "state"): Api.state,
     ("GET", "runtime_configs"): Api.runtime_configs,
     ("POST", "activate_runtime_config"): Api.activate_runtime_config,
@@ -856,6 +1116,8 @@ ROUTES = {
     ("POST", "set_map_root"): Api.set_map_root,
     ("POST", "set_gongcan_root"): Api.set_gongcan_root,
     ("POST", "render"): Api.render,
+    ("POST", "preview_assembly"): Api.preview_assembly,
+    ("POST", "commit_assembly"): Api.commit_assembly,
     ("POST", "preview_render"): Api.preview_render,
     ("POST", "cleanup_configs"): Api.cleanup_configs,
     ("GET", "params"): Api.params,
@@ -864,6 +1126,7 @@ ROUTES = {
     ("POST", "param_write"): Api.param_write,
     ("POST", "param_default"): Api.param_default,
     ("GET", "csv"): Api.csv_get,
+    ("POST", "save_edit"): Api.save_edit,
     ("POST", "csv_save"): Api.csv_save,
     ("POST", "csv_column"): Api.csv_column,
     ("POST", "run"): Api.run,
@@ -872,9 +1135,27 @@ ROUTES = {
     ("POST", "toolkit"): Api.toolkit,
     ("GET", "output"): Api.output,
     ("GET", "history"): Api.history,
+    ("POST", "history_compare"): Api.history_compare,
+    ("POST", "open_result_directory"): Api.open_result_directory,
     ("POST", "stop"): Api.stop,
     ("GET", "results"): Api.results,
     ("POST", "open_folder"): Api.open_folder,
+}
+
+
+@project_operation
+def inspect_build(_):
+    env = core.load_env()
+    return {'build_workflow': core.describe_build(env),
+            'build_values': {key: env.get(key, '') for key in core.BUILD_FIELDS},
+            'profile_revision': env.get('PROJECT_PROFILE_REVISION', '')}
+
+
+SKILLS = {
+    'build_inspect': ('POST', inspect_build),
+    'runtime_state': ('GET', Api.runtime_state),
+    'session_output': ('GET', Api.output),
+    'preflight': ('POST', Api.preflight),
 }
 
 
@@ -884,10 +1165,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, obj, code=200):
         if isinstance(obj, dict):
-            if obj.get('code') in ('RUNTIME_BUSY', 'FILE_CONFLICT'):
+            if obj.get('code') in ('RUNTIME_BUSY', 'FILE_CONFLICT', 'REQUEST_CONFLICT', 'INPUT_CHANGED', 'PREVIEW_STALE') and 'phase' not in obj:
                 code = 409
-            elif obj.get('code') == 'REVISION_REQUIRED':
+            elif obj.get('code') == 'OPERATION_LIMIT':
+                code = 429
+            elif obj.get('code') == 'OPERATION_NOT_FOUND':
+                code = 404
+            elif obj.get('code') in ('REVISION_REQUIRED', 'INVALID_BUILD_REQUEST', 'INVALID_ASSEMBLY_REQUEST'):
                 code = 400
+            elif obj.get('code') == 'ASSEMBLY_UNCONFIRMED':
+                code = 500
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -895,8 +1182,132 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _skill(self, parsed):
+        name = parsed.path[len('/api/skills/'):]
+
+        def reject(status, code, message):
+            return self._json(dict(ok=False, skill=name, data={}, code=code,
+                                   diagnostics=[dict(severity='error', message=message)]), status)
+
+        entry = SKILLS.get(name)
+        if entry is None:
+            return reject(404, 'SKILL_NOT_FOUND', '未找到此操作')
+        method, action = entry
+        if self.command != method:
+            return reject(405, 'METHOD_NOT_ALLOWED', f'此操作需要 {method} 请求')
+        try:
+            if method == 'GET':
+                payload = parse_qs(parsed.query, keep_blank_values=True)
+                if name == 'session_output':
+                    for field, default, minimum in [('sid', '', 1), ('since', '0', 0), ('limit', '500', 1)]:
+                        values = payload.get(field, [default])
+                        if len(values) != 1 or not re.fullmatch(r'[0-9]{1,16}', values[0]) or int(values[0]) < minimum:
+                            return reject(400, 'INVALID_REQUEST', f'无效的 {field}')
+            else:
+                size = int(self.headers.get('Content-Length', 0))
+                if not 0 <= size <= 65536:
+                    return reject(400, 'INVALID_REQUEST', '请求体长度无效')
+                payload = json.loads(self.rfile.read(size) or b'{}')
+                if not isinstance(payload, dict):
+                    return reject(400, 'INVALID_REQUEST', '请求体必须是 JSON 对象')
+        except ValueError:
+            return reject(400, 'INVALID_REQUEST', '无法解析请求')
+        try:
+            data = action(payload)
+        except Exception:
+            return reject(500, 'SKILL_FAILED', '服务未能完成此操作')
+        ok = data.get('ok', True) and not data.get('error')
+        diagnostics = list(data.get('issues', []))
+        if not ok and not diagnostics:
+            diagnostics.append(dict(severity='error', message=data.get('error') or data.get('message') or '操作未完成'))
+        code = data.get('code') or (None if ok else 'CHECK_FAILED')
+        return self._json(dict(ok=bool(ok), skill=name, data=data, diagnostics=diagnostics, code=code),
+                          404 if code == 'SESSION_NOT_FOUND' else 200)
+
+    def _events(self, parsed):
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        resume = self.headers.get_all('Last-Event-ID') or query.get('since', ['0'])
+        session = query.get('sid', [])
+        if (len(session) != 1 or len(resume) != 1 or
+                not re.fullmatch(r'[1-9][0-9]{0,15}', session[0]) or not re.fullmatch(r'[0-9]{1,16}', resume[0])):
+            return self._json({'error':'会话编号或日志游标无效'}, 400)
+        cursor = int(resume[0])
+        if not EVENT_SLOTS.acquire(blocking=False):
+            return self._json({'error':'日志订阅已满', 'code':'SUBSCRIPTION_LIMIT'}, 429)
+
+        def page_at(since):
+            return Api.output({'sid':session, 'since':[since], 'limit':[500]})
+
+        def emit(kind, payload, cursor_id=None):
+            event_id = '' if cursor_id is None else f'id: {cursor_id}\n'
+            data = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+            self.wfile.write(f'{event_id}event: {kind}\ndata: {data}\n\n'.encode('utf-8'))
+
+        try:
+            page = page_at(cursor)
+            if page.get('error'):
+                return self._json(page, 404)
+            if cursor > page['total']:
+                return self._json({'error':'日志游标超出会话范围', 'code':'INVALID_CURSOR'}, 409)
+            self.connection.settimeout(5)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+            previous = None
+            previous_tail = (cursor, '')
+            heartbeat = time.monotonic() + EVENT_HEARTBEAT
+            while True:
+                context = page.get('context') or {}
+                if page['lines']:
+                    end = page['next_since']
+                    emit('build_log' if context.get('operation') == 'build' else 'run_log',
+                         dict(sid=int(session[0]), since=cursor, next_since=end, lines=page['lines'],
+                              diagnostics=page.get('diagnostics', [])), end)
+                    cursor = end
+                if not page['has_more']:
+                    partial = page.get('partial', '')
+                    if (cursor, partial) != previous_tail:
+                        if partial or (previous_tail[0] == cursor and previous_tail[1]):
+                            emit('log_tail', dict(sid=int(session[0]), since=cursor, partial=partial,
+                                                 logChannel='build' if context.get('operation') == 'build' else 'run'))
+                        previous_tail = (cursor, partial)
+                    operation = None
+                    if context.get('operation_id'):
+                        record = BUILD_CHAIN.status(context['operation_id'])
+                        if record.get('ok'):
+                            operation = dict(operation_id=context['operation_id'], **{k:record[k] for k in ('phase','build_sid','run_sid')})
+                    state = (page['status'], page.get('cleanup_error'), operation)
+                    if state != previous:
+                        emit('state_change', {**{k:v for k,v in page.items() if k not in ('lines','diagnostics','partial')},
+                                              'sid':int(session[0]), 'operation':operation})
+                        previous = state
+                    if page['status'] in ('done', 'interrupted'):
+                        return
+                    if time.monotonic() >= heartbeat:
+                        self.wfile.write(b': heartbeat\n\n')
+                        heartbeat = time.monotonic() + EVENT_HEARTBEAT
+                    if select.select([self.connection], [], [], 0)[0]:
+                        return
+                    core.RUNNER.wait_for_output(int(session[0]), cursor, page['status'], partial,
+                                                min(.35, EVENT_HEARTBEAT))
+                page = page_at(cursor)
+                if page.get('error'):
+                    emit('state_change', page)
+                    return
+        except (BrokenPipeError, ConnectionError, TimeoutError):
+            return
+        finally:
+            EVENT_SLOTS.release()
+
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == '/api/events':
+            return self._events(parsed)
+        if parsed.path.startswith('/api/skills/'):
+            return self._skill(parsed)
         if parsed.path.startswith("/api/"):
             name = parsed.path[len("/api/"):]
             fn = ROUTES.get(("GET", name))
@@ -921,6 +1332,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path.startswith('/api/skills/'):
+            return self._skill(parsed)
         if not parsed.path.startswith("/api/"):
             return self._json({"error": "not found"}, 404)
         name = parsed.path[len("/api/"):]
@@ -953,6 +1366,7 @@ def main():
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
+        BUILD_CHAIN.shutdown()
         core.RUNNER.shutdown()
         server.server_close()
 

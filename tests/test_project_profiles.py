@@ -76,13 +76,14 @@ class ProjectProfileTests(unittest.TestCase):
         a['values'].update(MAP_ROOT=(self.root / 'maps').as_posix(), CONFIG_SRC='ThirdPart/Config')
         b['values'].update(MAP_ROOT=(self.root / 'old-maps').as_posix(),
                            DT_ROOT=(self.root / 'drivetest').as_posix())
-        a_id, b_id = map(project_config.project_id, (self.a, self.b))
+        a_id, b_id = 'existing-a', 'existing-b'
         self.file.write_text(json.dumps(dict(version=1, active=a_id, profiles={b_id: b, a_id: a},
             machine={'revision': 1, 'values': dict.fromkeys(project_config.MACHINE_FIELDS, '')})), encoding='utf-8')
         before = self.file.read_bytes()
         self.assertEqual(self.store.load(read_only=True)['DT_ROOT'], b['values']['DT_ROOT'])
         self.assertEqual(self.file.read_bytes(), before)
         switched = self.store.select(self.b)
+        self.assertEqual(switched['PROJECT_PROFILE_ID'], b_id)
         self.assertEqual(switched['MAP_ROOT'], a['values']['MAP_ROOT'])
         self.assertEqual(switched['DT_ROOT'], b['values']['DT_ROOT'])
         self.assertEqual(switched['CONFIG_SRC'], '')

@@ -22,8 +22,13 @@
     <span id="machine-config-note" role="status"></span>
   </form>
 </header>
+<section id="context-bar" aria-label="当前项目与任务">
+  <div class="view-picker" aria-label="视图选择"><button type="button" id="view-wizard" aria-pressed="true">六阶段向导</button><button type="button" id="view-workbench" aria-pressed="false">工作台</button></div>
+  <div class="context-fields"><span>项目 <strong id="context-project">待选择</strong><span id="desk-project"></span></span><span>预设 <strong id="context-preset">待选择</strong></span><span>程序 <strong id="context-build">待确认</strong></span><span>任务 <strong id="context-task">未加载</strong></span><span>会话 <strong id="context-session">空闲</strong></span></div>
+  <div id="desk-actions" aria-label="任务操作"></div>
+</section>
 <div id="hint" class="hint">把鼠标放到参数上，这里显示说明</div>
-<div class="layout">
+<div class="layout" id="wizard-layout">
  <aside class="workflow-sidebar" aria-label="工作流程">
   <p class="nav-eyebrow">工作流程</p><nav id="workflow-nav" aria-label="六个工作阶段"></nav>
   <ol id="workflow-steps" class="hidden" aria-hidden="true"></ol>
@@ -35,7 +40,7 @@
   <summary><span class="stage-number">01</span><span class="stage-heading"><strong>项目与环境</strong><span id="current-project-name">选择项目 · 确认目录与资源</span></span><span id="stage-project-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
   <div class="stage-body">
   <div class="project-context">
-    <label class="project-picker" for="project">当前项目 <select id="project" data-runtime-write aria-describedby="current-project-path"></select></label>
+    <label class="project-picker" for="project">当前项目 <select id="project" aria-label="当前项目" data-runtime-write aria-describedby="current-project-path"></select></label>
     <div class="project-location"><span class="field-help">项目目录</span><p id="current-project-path" class="project-path">尚未选择项目</p></div>
     <p id="env-note" class="field-help"></p>
   </div>
@@ -67,7 +72,7 @@
 <details class="workflow-stage" id="stage-inputs" data-stage="inputs" open>
   <summary><span class="stage-number">03</span><span class="stage-heading"><strong>任务与输入</strong><span>功能、地图、工参与运行配置</span></span><span id="stage-inputs-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
   <div class="stage-body"><p class="selection-summary" id="selection-note">选择运行配置，或从样例新建。</p>
-<section class="setup-card" aria-labelledby="runtime-config-heading">
+<section id="xml-resources" class="setup-card" aria-labelledby="runtime-config-heading">
   <h2 id="runtime-config-heading">运行配置 XML</h2>
   <label for="runtime-config-mode">配置来源</label>
   <select id="runtime-config-mode" class="txt" data-runtime-write><option value="existing">使用当前构建已有配置</option><option value="new">从样例新建／从任务包适配</option><option value="import">导入已有 XML 副本</option></select>
@@ -163,7 +168,7 @@
         <button id="btn-csv-col" data-runtime-write class="mini">应用整列</button>
         <span id="csv-msg" class="muted"></span>
       </div>
-      <div id="csv-wrap" class="csv-wrap"><span class="muted">选择工参后自动带入同一文件，点击加载查看内容</span></div>
+      <div id="csv-save-conflict" hidden></div><div id="csv-wrap" class="csv-wrap"><span class="muted">选择工参后自动带入同一文件，点击加载查看内容</span></div>
     </section>
 
 </details>
@@ -224,6 +229,7 @@
           <p class="field-help">已调研功能按源码调用链展示，包含其路损和数据依赖；“当前生效”按已确认开关过滤，实际运行还取决于数据与引擎分支。未分类及其他功能字段仍保留在全部视图。修改写入运行 XML 副本并备份；小区计算半径仍优先写入工参 CSV。</p>
         </div>
         <div class="row"><button id="btn-params-save" data-runtime-write type="button" class="hidden">重试保存未完成的修改</button><button id="btn-params-discard" type="button" class="hidden">放弃未保存的参数修改</button></div>
+        <div id="xml-save-conflict" hidden></div>
         <div id="params-area"></div>
       </section>
 </section>
@@ -232,13 +238,17 @@
 </details>
 <details class="workflow-stage" id="stage-run" data-stage="run" open>
   <summary><span class="stage-number">06</span><span class="stage-heading"><strong>运行与结果</strong><span>启动本次任务，查看产物与结果</span></span><span id="stage-run-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
-  <div class="stage-body"><section id="tab-run"><div class="row"><span id="run-info" class="muted">尚未装配</span><button id="btn-run" aria-describedby="run-action-reason" data-runtime-write class="primary">运行 lishuttle</button><span id="run-status" class="badge hidden"></span></div><p id="run-action-reason" class="field-help" role="status">完成装配与检查后启动。</p>
+  <div class="stage-body"><section id="tab-run"><div class="row"><span id="run-info" class="muted">尚未装配</span><button id="btn-run" aria-describedby="run-action-reason" data-runtime-write class="primary">运行 lishuttle</button><button id="btn-build-run" type="button" data-runtime-write>增量编译并运行</button><span id="run-status" class="badge hidden"></span></div><p id="run-action-reason" class="field-help" role="status">完成装配与检查后启动。</p>
 <pre id="run-outcome" class="validation-report" aria-live="polite"></pre>
 </section>
-<section class="run-history" aria-labelledby="run-history-title">
+<section id="history-resources" class="run-history" aria-labelledby="run-history-title">
   <div class="row"><strong id="run-history-title">最近运行</strong><button id="btn-history-refresh" class="mini">刷新记录</button><span id="run-history-page" class="muted"></span><button id="btn-history-prev" class="mini" disabled>上一页</button><button id="btn-history-next" class="mini" disabled>下一页</button></div>
   <p id="run-history-status" class="field-help" role="status">运行记录保存在本机，按当前项目查看。</p>
   <div id="run-history-list" class="history-list" aria-label="当前项目最近运行"></div>
+  <section id="history-comparison" hidden aria-label="历史参数比较">
+    <div class="row"><button type="button" id="btn-history-compare" class="mini">比较当前参数</button><button type="button" id="btn-history-rerun" class="mini" data-runtime-write disabled>用当前配置重跑</button></div>
+    <pre id="history-comparison-text" class="validation-report" aria-live="polite"></pre>
+  </section>
 </section>
 <section id="tab-results" class="legacy-view">
       <div class="row">
@@ -250,6 +260,9 @@
         <span id="result-status" class="badge hidden"></span>
       </div>
       <pre id="result-validation" class="validation-report" aria-live="polite"></pre>
+      <section id="result-card" class="result-card" hidden aria-labelledby="result-card-title">
+        <h3 id="result-card-title"></h3><pre id="result-card-body" class="validation-report"></pre>
+      </section>
       <div class="cols2">
         <div><div class="panel-title">输出文件</div><div id="result-files"></div>
 </div>
@@ -259,7 +272,13 @@
 </div>
 </details>
 </main></div>
-<details id="operation-panel" class="operation-panel" open><summary><strong id="operation-title">操作日志</strong><span class="field-help">编译、体检、装配与运行的共享日志</span></summary><div class="operation-body"><div class="row"><button id="btn-stop">停止当前操作</button><button id="btn-export-log" disabled title="导出当前会话截至此刻的全部控制台日志">导出日志</button><span id="run-connection" class="field-help" role="status" aria-live="polite"></span></div><pre id="run-console" class="console" aria-label="当前操作日志"></pre></div></details>
+<task-workbench id="workbench" hidden>
+  <details id="desk-resources" open><summary>任务与资源</summary><p id="desk-current-task" class="selection-summary"></p><div id="desk-xml"></div><div id="desk-history"></div></details>
+  <section id="desk-editor" aria-label="参数和工参编辑"><h2>任务编辑</h2><div id="desk-params"></div><div id="desk-csv"></div></section>
+  <section id="desk-review" aria-label="检查与结果"><h2>检查与结果</h2><div id="desk-check"></div><div id="desk-results"></div></section>
+</task-workbench>
+<details id="operation-panel" class="operation-panel" open><summary><strong id="operation-title">操作日志</strong><span class="field-help">编译、体检、装配与运行的共享日志</span></summary><div class="operation-body"><div class="row"><button id="btn-stop">停止当前操作</button><button id="btn-export-log" disabled title="导出当前会话截至此刻的全部控制台日志">导出日志</button><span id="run-connection" class="field-help" role="status" aria-live="polite"></span></div><div id="desk-log-tools" class="row"><label>通道 <select id="log-channel"><option value="build">编译日志</option><option value="run" selected>运行日志</option></select></label><label>显示 <select id="log-filter"><option value="all">所有行</option><option value="error">错误</option><option value="warning">警告</option></select></label><label>高亮关键词 <input id="log-keyword" type="search" maxlength="120"></label><span id="log-window-note" class="field-help"></span></div>
+<pre id="channel-console" class="console" aria-label="所选通道的日志" tabindex="0"></pre><div id="compiler-diagnostics" aria-label="编译诊断"></div><pre id="run-console" class="console" aria-label="当前操作日志"></pre></div></details>
 <script src="workflow-state.js"></script>
 <script src="api-client.js"></script>
 <script src="project-build.js"></script>
@@ -268,6 +287,7 @@
 <script src="editors.js"></script>
 <script src="indoor-building.js"></script>
 <script src="runtime-session.js"></script>
+<script src="workbench.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -1,5 +1,6 @@
 """Existing XML selection must not become another rendering operation."""
 import hashlib
+import os
 import json
 from pathlib import Path
 import sys
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'platform/backend'))
 import core
+from indoor_building_export import SOURCE
 from server import Api
 
 
@@ -37,12 +39,60 @@ class RuntimeConfigApiTests(unittest.TestCase):
     def listing(self):
         return Api.runtime_configs({})
 
-    def activate(self, **changes):
+    def selection(self):
         listing = self.listing()
-        body = dict(schema='saved.xml', revision=hashlib.sha256(self.schema.read_bytes()).hexdigest(),
+        return dict(schema='saved.xml', revision=listing['configs'][0]['revision'],
                     scope=listing['scope'], func='predindoor', task_id='7')
+
+    def activate(self, **changes):
+        body = self.selection()
         body.update(changes)
         return Api.activate_runtime_config(body)
+
+    def test_catalog_and_restoration_do_not_compute_file_digests(self):
+        source = self.project / SOURCE
+        source.parent.mkdir(parents=True)
+        source.write_text('#if false\nstd::string filePath = m_calcParams.pathlossDirectory + "/building.txt";\n'
+                          'pBuilding->Export(filePath.c_str());\n#endif\n', encoding='utf-8')
+        reviewed_source = self.project / 'Prediction/src/PredParams.cpp'
+        reviewed_source.parent.mkdir(parents=True)
+        reviewed_source.write_text('// local engine', encoding='utf-8')
+        with patch.object(hashlib, 'sha256', side_effect=AssertionError('unexpected digest computation')):
+            first = self.selection()
+            self.assertTrue(Api.activate_runtime_config(first)['ok'])
+            listing = self.listing()
+            self.assertEqual(listing['selected']['schema'], 'saved.xml')
+            self.assertEqual(listing['configs'][0]['revision'], first['revision'])
+            self.assertTrue(Api.activate_runtime_config(self.selection())['ok'])
+            params = Api.params(dict(schema=['saved.xml'], func=['predindoor'], edit=['1']))
+            self.assertIn('edit', params)
+            self.assertTrue(params['indoor_building_export']['supported'])
+            self.assertFalse(params['indoor_building_export']['enabled'])
+
+    def test_same_size_and_timestamp_edit_invalidates_listed_xml(self):
+        request = self.selection()
+        stat = self.schema.stat()
+        changed = self.raw.replace(b'<MaxDeepth>3<', b'<MaxDeepth>4<')
+        self.assertNotEqual(changed, self.raw)
+        self.schema.write_bytes(changed)
+        os.utime(self.schema, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual(self.schema.stat().st_mtime_ns, stat.st_mtime_ns)
+        response = Api.activate_runtime_config(request)
+        self.assertEqual(response.get('code'), 'FILE_CONFLICT', response)
+        latest = self.selection()
+        self.assertNotEqual(latest['revision'], request['revision'])
+        self.assertTrue(Api.activate_runtime_config(latest)['ok'])
+
+    def test_restores_selection_after_previous_observation_is_unavailable(self):
+        self.assertTrue(self.activate()['ok'])
+        with patch('observed_files._versions', type(__import__('observed_files')._versions)()), \
+             patch('observed_files._retained', 0):
+            listing = self.listing()
+            selected = listing['selected']
+            self.assertEqual((selected['schema'], selected['func'], selected['task_id']),
+                             ('saved.xml', 'predindoor', '7'))
+            self.assertEqual(selected['revision'], '')
+            self.assertTrue(Api.activate_runtime_config(self.selection())['ok'])
 
     def test_load_remembers_selection_without_touching_xml_or_assembly(self):
         modified = self.schema.stat().st_mtime_ns
@@ -77,7 +127,7 @@ class RuntimeConfigApiTests(unittest.TestCase):
         self.assertEqual(self.schema.read_bytes(), self.raw)
 
     def test_params_supplies_current_xml_engineering_path_without_task_package(self):
-        result = Api.params(dict(schema=['saved.xml'], func=['predindoor']))
+        result = Api.params(dict(schema=['saved.xml'], func=['predindoor'], edit=['1']))
         self.assertNotIn('error', result)
         self.assertEqual(result['inputs']['engineering_file'], (self.runtime.parent / 'inputs/ap.csv').as_posix())
 

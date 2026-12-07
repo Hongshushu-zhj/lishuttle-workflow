@@ -311,7 +311,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
+        try: self.wfile.write(payload)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError): pass
 
     def do_GET(self):
         if self.path.startswith("/api/"):
@@ -607,6 +608,7 @@ def check():
             fixture.csv_revision += 1
             cell = page.locator("#csv-wrap td[contenteditable]").first
             cell.fill("csv-draft")
+            page.once('dialog', lambda dialog: dialog.accept())
             page.locator("#btn-csv-save").click()
             expect(page.locator("#hint")).to_contain_text("Fixture CSV conflict")
             expect(cell).to_have_text("csv-draft")
@@ -622,10 +624,12 @@ def check():
                 cells = page.locator("#csv-wrap td[contenteditable]")
                 expect(cells).to_have_count(2)
                 cells.first.fill(f"first-{count}")
+                page.once('dialog', lambda dialog: dialog.accept())
                 page.locator("#btn-csv-save").click()
                 expect(page.locator("#btn-csv-discard")).to_be_hidden()
                 assert fixture.csv_rows == [[f"first-{count}"], ["2"]]
                 cells.last.fill(f"second-{count}")
+                page.once('dialog', lambda dialog: dialog.accept())
                 page.locator("#btn-csv-save").click()
                 expect(page.locator("#btn-csv-discard")).to_be_hidden()
                 assert fixture.csv_rows == [[f"first-{count}"], [f"second-{count}"]]
@@ -658,6 +662,7 @@ def check():
             assert fixture.indoor_values['IsForcedCalc'] == 'true'
             default = page.locator('button[data-default-tag="MaxDeepth"]')
             expect(default).to_have_attribute('title', re.compile('indoorruntimeschema.xml'))
+            page.once('dialog', lambda dialog: dialog.accept())
             default.click()
             expect(page.locator('input[data-tag="MaxDeepth"]')).to_have_value('6')
             passed.append('indoor ray and scaling parameters display, save to XML and restore the indoor sample default')
@@ -743,5 +748,190 @@ def check():
                           api_endpoints=sorted(set(name for name, _ in fixture.requests))), indent=2))
 
 
+def check_workbench(confirmed=False, results=False):
+    class DeskFixture(Fixture):
+        def reply(self, endpoint, body):
+            if confirmed and endpoint=='preflight' and getattr(self,'missing_input',False):
+                self.requests.append((endpoint,body))
+                return dict(ok=False,issues=[dict(severity='error',field='MaxDeepth',path='saved.xml',message='请核对参数')])
+            if confirmed and endpoint=='state': return dict(super().reply(endpoint,body),assembly_preview_version=2)
+            if confirmed and endpoint=='preview_assembly':
+                self.requests.append((endpoint,body)); self.preview=body
+                return dict(preview_id='preview-1',files=[dict(path='launch.vs.json',action='修改',reason='同步启动项')])
+            if confirmed and endpoint=='commit_assembly':
+                self.requests.append((endpoint,body))
+                assert body['preview_id']=='preview-1' and body.get('request_id')
+                if not hasattr(self, 'assembly_reply'):
+                    self.assembly_reply = self.activate_runtime(self.preview)
+                return self.assembly_reply
+            if confirmed and endpoint=='params':
+                return dict(super().reply(endpoint,body),edit=dict(edit_id='open',expected_mtime_ns='1'))
+            if confirmed and endpoint=='save_edit':
+                self.requests.append((endpoint,body))
+                if body['edit_id']=='open':
+                    return dict(ok=False,code='FILE_CONFLICT',merge=True,versions=dict(opened='6',current='6',draft=body['value']),
+                                confirmation=dict(edit_id='confirmed',expected_mtime_ns='2'))
+                assert body['edit_id']=='confirmed'
+                return super().reply('param_write',dict(schema='saved.xml',tag=body['tag'],value=body['value'],revision='revision-1'))
+            if results and endpoint == 'history':
+                ids = (705, 704) if getattr(self,'rerun',False) else (704,)
+                return dict(runs=[dict(self.run_result(sid), result=dict(verdict='success')) for sid in ids],total=len(ids))
+            if results and endpoint == 'results' and body.get('sid'):
+                return self.run_result(int(body['sid'][0]))
+            if results and endpoint == 'history_compare':
+                self.requests.append((endpoint,body))
+                assert body['sid']==704 and body['schema']=='saved.xml'
+                return dict(ok=True,sid=704,rerun_id='confirmed-review',archive_available=True,
+                            changes=[dict(field='PRESET',old='debug',current='release')],
+                            parameters=[dict(path='/RuntimeSchema/MaxDeepth[1]',action='changed',old='6',current='9')])
+            if results and endpoint == 'open_result_directory':
+                self.requests.append((endpoint,body)); assert 'path' not in body
+                return dict(ok=True)
+            if results and endpoint == 'run' and body.get('history_sid'):
+                self.requests.append((endpoint, body))
+                assert body['history_sid']==704 and body['rerun_id']=='confirmed-review' and body['schema']=='saved.xml'
+                self.rerun=True
+                return dict(sid=705,context=self.run_result(705)['context'],runtime=dict(busy=True,phase='running',sid=705))
+            if results and endpoint == 'output' and (body.get('sid')==['705'] or (body.get('sid')==['704'] and not self.runtime['busy'])):
+                sid=int(body['sid'][0]); report=self.run_result(sid)
+                return dict(report, lines=[f'Completed {sid}'],total=1,next_since=1,has_more=False,result=report)
+            if endpoint == 'run':
+                self.requests.append((endpoint, body))
+                self.runtime = dict(busy=True, phase='running', operation='run', sid=704)
+                return dict(sid=704, runtime=self.runtime)
+            if endpoint == 'output' and body.get('sid') == ['704']:
+                since = int(body.get('since', ['0'])[0])
+                return dict(lines=[] if since else ['Workbench run started'], total=1, next_since=1,
+                            has_more=False, status='running', context=dict(operation='run'))
+            return super().reply(endpoint, body)
+
+        def run_result(self,sid):
+            metric = dict(region=0,layer=1,metric='RSRP',status='current',valid=sid-700,invalid=1,ratio=(sid-700)/(sid-699),path='RSRP_1.dem')
+            return dict(sid=sid,status='done',exit=0,label='Indoor',associated=True,historical=True,verdict='success',
+                        context=dict(project=self.project,func='predindoor',schema_name='saved.xml',task_name='actual-A'),
+                        dir=f'C:/fixture/outputs/{sid}',exists=True,archive=dict(dir=f'C:/fixture/archive/{sid}'),
+                        process=dict(status='exited',exit=0),business=dict(status='usable',metrics=[metric],building=dict(status='old',path='building.txt')))
+
+        def runtime_description(self, schema, raw=None):
+            return dict(schema=schema, runtime_name='actual-A', scene='indoor', loadable=True,
+                        revision='revision-1', file=f'{self.project}/build/release/Bin/runtimelibrary/{schema}',
+                        engineering_file='C:/fixture/external-actual-A/ap.csv', out_dir='C:/fixture/outputs/actual-A')
+
+    fixture = DeskFixture()
+    server = ThreadingHTTPServer(('127.0.0.1', 0), partial(Handler, fixture=fixture))
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=browser_path(), headless=True)
+            page = browser.new_page(viewport={'width': 1440, 'height': 900})
+            errors = []; page.on('pageerror', lambda err: errors.append(str(err)))
+            page.goto(f'http://127.0.0.1:{server.server_port}')
+            expect(page.locator('#view-wizard')).to_have_attribute('aria-pressed','true')
+            expect(page.locator('#stage-project #project')).to_be_visible()
+            page.locator('input[name="func"][value="predindoor"]').check()
+            page.select_option('#runtime-config-select','saved.xml'); page.click('#btn-runtime-config-use')
+            if confirmed:
+                expect(page.locator('#runtime-config-details')).to_contain_text('launch.vs.json')
+                assert not [n for n,_ in fixture.requests if n=='commit_assembly']
+                def lose_first_reply(route):
+                    assert route.fetch().ok
+                    route.abort()
+                page.route('**/api/commit_assembly', lose_first_reply, times=1)
+                page.click('#btn-runtime-config-use')
+                expect(page.locator('#runtime-config-status')).to_contain_text('可再次点击确认')
+                page.click('#btn-runtime-config-use')
+            expect(page.locator('#workbench')).to_be_visible(); expect(page.locator('#desk-project #project')).to_be_visible()
+            expect(page.locator('#context-task')).to_contain_text('#1')
+            expect(page.locator('#desk-resources #run-history-list')).to_be_visible()
+            assert page.locator('#workbench').evaluate('n=>getComputedStyle(n).gridTemplateColumns.split(" ").length') == 3
+            page.evaluate('window.originalProject = document.querySelector("#project")')
+            editor=page.locator('#params-area input[data-tag="MaxDeepth"]'); expect(editor).to_be_visible()
+            if confirmed:
+                commits = [body for name, body in fixture.requests if name == 'commit_assembly']
+                assert len(commits) == 2 and commits[0] == commits[1]
+                assert len([name for name, _ in fixture.requests if name == 'preview_assembly']) == 1
+                page.click('#btn-preflight'); expect(page.locator('#btn-run')).to_be_enabled()
+                fixture.missing_input=True
+            editor.fill('9'); boundary=len(fixture.requests)
+            if confirmed:
+                expect(page.locator('#preflight-report')).to_have_text('尚未检查当前修改')
+                expect(page.locator('#btn-run')).to_be_disabled()
+            page.click('#view-wizard'); expect(page.locator('#stage-project #project')).to_be_visible()
+            page.click('#view-workbench'); expect(editor).to_have_value('9'); assert page.evaluate('S.xmlDirty')
+            assert page.evaluate('originalProject === document.querySelector("#project")')
+            assert not [n for n,_ in fixture.requests[boundary:] if n in ('param_write','csv_save','run','toolkit','build_and_run')]
+            page.select_option('#project',PROJECT_B); expect(page.locator('#project')).to_have_value(STATE['project'])
+            page.click('#btn-params-save')
+            if confirmed:
+                expect(page.locator('#xml-save-conflict')).to_contain_text('磁盘当前值')
+                page.get_by_role('button',name='保留磁盘其他修改，保存此字段').click()
+            page.wait_for_function('!S.xmlDirty && !S.parameterWrites')
+            if confirmed:
+                problem=page.locator('#preflight-report button')
+                expect(problem).to_contain_text('MaxDeepth')
+                expect(page.locator('#preflight-report')).to_contain_text('1 项错误，0 项警告')
+                page.fill('#params-search','找不到的参数'); expect(editor).to_have_count(0)
+                problem.click(); expect(editor).to_be_focused()
+                fixture.missing_input=False
+            page.click('#btn-preflight'); expect(page.locator('#btn-run')).to_be_enabled()
+            expect(page.locator('#desk-actions #btn-run')).to_be_visible()
+            page.click('#btn-run'); expect(page.locator('#context-session')).to_contain_text('#704')
+            expect(page.locator('#channel-console')).to_contain_text('Workbench run started')
+            attachment = page.evaluate('S.consoleAttachment')
+            page.click('#view-wizard'); page.click('#view-workbench')
+            assert page.evaluate('[S.sid, S.consoleAttachment]') == [704, attachment]
+            assert [body['schema'] for name, body in fixture.requests if name == 'run'] == ['saved.xml']
+            batch = "Workbench.receive(703,'build',['OK','warning: 中文','error: <script>'],0,[])"
+            page.evaluate(batch); page.evaluate(batch)
+            assert page.locator('#desk-line-703-3').count() == 1
+            page.select_option('#log-filter','warning'); expect(page.locator('#channel-console')).to_have_text('warning: 中文')
+            assert page.evaluate('Workbench.locate(703,3) && document.activeElement.id === "desk-line-703-3"')
+            page.select_option('#log-channel','build'); page.select_option('#log-filter','error'); page.fill('#log-keyword','<script>')
+            expect(page.locator('#channel-console mark')).to_have_text('<script>'); expect(page.locator('#channel-console')).not_to_contain_text('warning')
+            with page.expect_download() as downloaded: page.click('#btn-export-log')
+            assert downloaded.value.suggested_filename.endswith('session-703.log')
+            assert 'Fixture build complete' in downloaded.value.path().read_text(encoding='utf-8-sig')
+            page.select_option('#log-channel','run'); page.select_option('#log-filter','all'); expect(page.locator('#channel-console')).to_contain_text('Workbench run started')
+            page.evaluate('clearRuntimeEvidence()'); expect(page.locator('#channel-console')).to_be_empty()
+            expect(page.locator('#btn-export-log')).to_be_disabled()
+            fixture.runtime = dict(busy=False, phase='idle')
+            page.evaluate('sessionStorage.clear()')
+            page.reload(); expect(page.locator('#desk-project #project')).to_be_visible(); expect(editor).to_be_visible()
+            page.set_viewport_size({'width':390,'height':844}); expect(page.locator('#desk-resources')).not_to_have_attribute('open','')
+            page.locator('#desk-resources > summary').focus(); page.keyboard.press('Enter'); expect(page.locator('#desk-xml #runtime-config-select')).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            for control in ('#btn-run','#btn-stop','#btn-build-run'): expect(page.locator('#desk-actions '+control)).to_be_visible()
+            page.locator('#view-wizard').focus(); page.keyboard.press('Enter'); expect(page.locator('#stage-project #project')).to_be_visible()
+            assert page.evaluate('new Set([...document.querySelectorAll("[id]")].map(n=>n.id)).size === document.querySelectorAll("[id]").length')
+            page.reload(); expect(page.locator('#stage-project #project')).to_be_visible()
+            if results:
+                page.set_viewport_size({'width':1440,'height':900}); page.click('#view-workbench')
+                page.locator('#desk-resources').evaluate('el=>el.open=true')
+                page.locator('#run-history-list [data-history-sid="704"]').click()
+                expect(page.locator('#result-card-title')).to_have_text('室内覆盖预测')
+                expect(page.locator('#result-card-body')).to_contain_text('80%')
+                page.click('#btn-history-compare'); expect(page.locator('#history-comparison-text')).to_contain_text('MaxDeepth[1]')
+                page.once('dialog', lambda dialog: dialog.dismiss()); page.click('#btn-history-rerun')
+                assert len([1 for name,_ in fixture.requests if name=='run']) == 1
+                page.once('dialog', lambda dialog: dialog.accept()); page.click('#btn-history-rerun')
+                expect(page.locator('#channel-console')).to_contain_text('Completed 705')
+                page.locator('#run-history-list [data-history-sid="705"]').click()
+                expect(page.locator('#result-card-body')).to_contain_text('83.33%')
+                with page.expect_response(lambda r: r.url.endswith('/api/open_result_directory')):
+                    page.click('#btn-open-archive')
+                assert [body['sid'] for name,body in fixture.requests if name=='open_result_directory'] == [705]
+                page.locator('#run-history-list [data-history-sid="704"]').click()
+                expect(page.locator('#result-card-body')).to_contain_text('80%')
+                assert [body.get('history_sid') for name,body in fixture.requests if name=='run'] == [None,704]
+            assert not errors, errors
+            browser.close()
+    finally:
+        server.shutdown(); server.server_close(); thread.join()
+    print('PASS: historical comparison, cancelled confirmation, rerun and independent result cards' if results else
+          'PASS: desktop and mobile workbench, shared controls, draft preservation, session logs and export')
+
+
 if __name__ == "__main__":
-    check()
+    if '--results' in sys.argv: check_workbench(confirmed=True,results=True)
+    elif '--workbench' in sys.argv or '--confirmed' in sys.argv: check_workbench(confirmed='--confirmed' in sys.argv)
+    else: check()

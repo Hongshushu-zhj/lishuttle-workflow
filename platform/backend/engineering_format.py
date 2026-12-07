@@ -1,5 +1,9 @@
 """Shared CellLoader layout and conservative CSV header recognition."""
+import codecs
+import csv
 import hashlib
+import io
+import math
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
@@ -76,7 +80,7 @@ def _decode_format(raw):
     raise ValueError('文件不是 UTF-8 或 GB18030 文本')
 
 
-def cell_layout(bin_dir):
+def cell_layout(bin_dir, byte_version=False):
     path = Path(bin_dir) / 'cellformat.xml'
     try:
         raw = path.read_bytes()
@@ -86,7 +90,7 @@ def cell_layout(bin_dir):
     except OSError as exc:
         return dict(columns=DEFAULT_COLUMNS.copy(), header_lines=2, source='CellLoader.h defaults',
                     revision='unreadable', explicit=False, error=f'cellformat.xml 无法读取：{exc}')
-    revision = hashlib.sha256(raw).hexdigest()
+    revision = 'cellformat-v1' if byte_version else hashlib.sha256(raw).hexdigest()
     try:
         text = _decode_format(raw)
         text = re.sub(r'<\?xml\b.*?\?>', '', text, flags=re.S)
@@ -118,12 +122,12 @@ def cell_layout(bin_dir):
                     revision=revision, explicit=False, error=f'cellformat.xml 无法解析：{exc}')
 
 
-def grid_layout(rows, bin_dir=None, indoor=False):
+def grid_layout(rows, bin_dir=None, indoor=False, byte_version=False):
     if indoor:
         layout = dict(columns=INDOOR_COLUMNS.copy(), header_lines=2, source='indoor fixed offsets',
                       revision='indoor-fixed', explicit=True, error='')
     elif bin_dir is not None:
-        layout = cell_layout(bin_dir)
+        layout = cell_layout(bin_dir,byte_version=True) if byte_version else cell_layout(bin_dir)
     else:
         layout = dict(columns={}, header_lines=0, source='recognized headers', revision='missing',
                       explicit=False, error='')
@@ -152,3 +156,78 @@ def grid_layout(rows, bin_dir=None, indoor=False):
                 layout['error'] = f'{tag} 表头列位与 cellformat.xml 冲突'
     layout['editable'] = not layout['error']
     return layout
+
+
+def validation_rules(columns, indoor):
+    limits = {'Azimuth': ('方位角', 0, 360), 'Tilt': ('机械下倾角', None, None),
+              'ElecTilt': ('电下倾角', None, None), 'SenseTilt': ('感知下倾角', None, None)}
+    limits.update({'x': ('室内 x 坐标', None, None), 'y': ('室内 y 坐标', None, None)} if indoor else
+                  {'Longitude': ('经度', -180, 180), 'Latitude': ('纬度', -90, 90)})
+    rules = {}
+    for tag, (label, low, high) in limits.items():
+        col = columns.get(tag, -1)
+        if col >= 0:
+            rules.setdefault(col, dict(label=label, low=low, high=high, tilt=tag.endswith('Tilt')))
+    return rules
+
+
+def csv_writable(path):
+    return bool(Path(path).stat().st_mode & 0o222)
+
+
+def validate_value(value, rule, row):
+    number = float(value) if re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', value.strip()) else math.nan
+    if not math.isfinite(number) or (rule['low'] is not None and not rule['low'] <= number <= rule['high']):
+        raise ValueError(f"第 {row + 1} 行{rule['label']}无效")
+
+
+def rewrite_records(raw, encoding, headers, rules, *, rows=None, changes=None, column=None):
+    """Copy original physical lines for every unchanged logical record."""
+    if sum(mode is not None for mode in (rows, changes, column)) != 1:
+        raise ValueError('请选择一种工参修改方式')
+    if rows is not None and not isinstance(rows, list): raise ValueError('CSV 数据行无效')
+    pending = {}
+    if changes is not None:
+        if not isinstance(changes, list): raise ValueError('工参修改列表无效')
+        for edit in changes:
+            if not isinstance(edit, dict): raise ValueError('工参修改项无效')
+            r, c, v = (edit.get(k) for k in ('row', 'column', 'value'))
+            if type(r) is not int or type(c) is not int or min(r, c) < 0 or not isinstance(v, str):
+                raise ValueError('工参修改位置或内容无效')
+            pending.setdefault(r, {})[c] = v
+    codec = 'utf-8' if encoding == 'utf-8-sig' else encoding
+    output = bytearray(codecs.BOM_UTF8 if encoding == 'utf-8-sig' else b'')
+    physical = re.findall(rb'[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$', raw[len(output):])
+    reader = csv.reader((line.decode(codec) for line in physical), strict=True)
+    start = count = 0
+    for index, original in enumerate(reader):
+        record = b''.join(physical[start:reader.line_num]); start = reader.line_num
+        r = index - len(headers)
+        if r < 0:
+            if original != headers[index]: raise ValueError('工参表头已变化，请重新加载')
+            output.extend(record); continue
+        count += 1
+        if rows is not None:
+            if r >= len(rows) or not isinstance(rows[r], list) or not all(isinstance(v, str) for v in rows[r]):
+                raise ValueError('CSV 数据行无效')
+            updated = rows[r]
+        else:
+            updated = original.copy()
+            if column is not None and any(original):
+                c, value = column
+                updated.extend([''] * max(0, c + 1 - len(updated))); updated[c] = value
+            for c, value in pending.pop(r, {}).items():
+                if c >= len(updated): raise ValueError('工参修改列超出范围')
+                updated[c] = value
+        if updated == original:
+            output.extend(record); continue
+        for c, rule in rules.items():
+            if c < len(updated) and (c >= len(original) or updated[c] != original[c]):
+                validate_value(updated[c], rule, r)
+            elif len(updated) <= c < len(original): raise ValueError('不能删除工参数值列')
+        ending = re.search(rb'(\r\n|\r|\n)\Z', record)
+        buf = io.StringIO(newline=''); csv.writer(buf, lineterminator='\r\n').writerow(updated)
+        output.extend(buf.getvalue()[:-2].encode(codec))
+        if ending: output.extend(ending[0])
+    if pending or (rows is not None and len(rows) != count): raise ValueError('工参修改行超出范围')
+    return bytes(output)

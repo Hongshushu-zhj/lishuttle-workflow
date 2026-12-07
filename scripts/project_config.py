@@ -1,7 +1,6 @@
 """Single local configuration source for the web application and command line."""
 import argparse
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +8,7 @@ import re
 import shutil
 import tempfile
 import threading
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 MACHINE_FIELDS = ('VS_ROOT', 'CMAKE', 'NINJA', 'VCVARS')
@@ -36,7 +36,8 @@ def _runtime_selection_value(value):
     if not isinstance(value, dict) or set(value) != {'schema', 'revision', 'func', 'task_id'}:
         raise ValueError('运行配置选择必须包含 schema、revision、func 和 task_id')
     validate_runtime_schema_name(value['schema'])
-    if not isinstance(value['revision'], str) or not re.fullmatch(r'[0-9a-f]{64}', value['revision']):
+    if not isinstance(value['revision'], str) or (value['revision'] and not re.fullmatch(
+            r'[0-9a-f]{64}|observed-[A-Za-z0-9_-]{32}', value['revision'])):
         raise ValueError('运行配置内容版本无效')
     if not isinstance(value['func'], str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', value['func']):
         raise ValueError('运行功能无效')
@@ -59,9 +60,16 @@ def validate_operation(env, operation):
         raise ValueError('当前项目配置未完成，请先填写：' + '、'.join(missing))
 
 
-def project_id(path):
-    canonical = os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
-    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:20]
+def canonical_project(path):
+    return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
+
+
+def profile_key(data, project):
+    if not project:
+        return data['active']
+    canonical = canonical_project(project)
+    return next((key for key, profile in data['profiles'].items()
+                 if canonical_project(profile['path']) == canonical), '')
 
 
 def read_legacy(path):
@@ -131,7 +139,7 @@ class ProjectStore:
             data = {'version': 1, 'active': '', 'profiles': {}}
             if legacy.get('PROJECT_DIR'):
                 path = legacy['PROJECT_DIR']
-                key = project_id(path)
+                key = 'legacy-profile'
                 data['active'] = key
                 data['profiles'][key] = self._blank(path)
                 data['profiles'][key]['values'].update({k: legacy[k] for k in FIELDS if k in legacy})
@@ -198,7 +206,7 @@ class ProjectStore:
         # must not create a lock, backup or migrated profile while inputs are held.
         with LOCK if read_only else self._locked():
             data = self._read(persist=not read_only)
-            key = project_id(project) if project else data['active']
+            key = profile_key(data, project)
             if allow_empty and not project and not key:
                 return dict(dict.fromkeys(FIELDS + IDENTITY, ''), **data['machine']['values'],
                             MACHINE_CONFIG_REVISION=str(data['machine'].get('revision', 1)))
@@ -213,8 +221,9 @@ class ProjectStore:
     def select(self, path):
         with self._locked():
             data = self._read()
-            key = project_id(path)
-            if key not in data['profiles']:
+            key = profile_key(data, path)
+            if not key:
+                key = uuid.uuid4().hex
                 data['profiles'][key] = self._blank(path)
             data['active'] = key
             atomic_json(self.file, data)
@@ -227,7 +236,7 @@ class ProjectStore:
             raise ValueError('配置必须是单行文本，不允许双引号、换行或空字符')
         with self._locked():
             data = self._read()
-            key = project_id(project) if project else data['active']
+            key = profile_key(data, project)
             if key not in data['profiles']:
                 raise ValueError('请先添加并选择本地项目')
             profile = data['profiles'][key]
@@ -313,7 +322,7 @@ class ProjectStore:
             raise ValueError('只读查询不能保存任务绑定')
         with LOCK if read_only else self._locked():
             data = self._read(persist=not read_only)
-            profile = data['profiles'][project_id(project) if project else data['active']]
+            profile = data['profiles'][profile_key(data, project)]
             if value is not None:
                 profile['bindings'][key] = value
                 atomic_json(self.file, data)
@@ -321,14 +330,15 @@ class ProjectStore:
 
     def runtime_selection(self, scope, value=None, project=None, read_only=False):
         """Remember execution choices per actual Bin without changing input revision."""
-        if not isinstance(scope, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', scope):
+        if (not isinstance(scope, str) or not scope or '\0' in scope or '\r' in scope or '\n' in scope
+                or (not Path(scope).is_absolute() and not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', scope))):
             raise ValueError('运行配置构建范围无效')
         if read_only and value is not None:
             raise ValueError('只读查询不能保存运行配置选择')
         saved = _runtime_selection_value(value) if value is not None else None
         with LOCK if read_only else self._locked():
             data = self._read(persist=not read_only)
-            key = project_id(project) if project else data['active']
+            key = profile_key(data, project)
             profile = data['profiles'].get(key)
             if profile is None:
                 # A read of an unconfigured installation has no selection.
@@ -348,10 +358,8 @@ class ProjectStore:
 
 def write_snapshot(env, directory=None):
     directory = Path(directory or ROOT / 'env/snapshots')
-    digest = hashlib.sha256(json.dumps(env, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
-    path = directory / (digest + '.json')
-    if not path.is_file():
-        atomic_json(path, env)
+    path = directory / (uuid.uuid4().hex + '.json')
+    atomic_json(path, env)
     return str(path)
 
 
@@ -361,7 +369,7 @@ def load_local(env_file=None, project=None, snapshot=None):
         env = json.loads(Path(snapshot).read_text(encoding='utf-8'))
         if not isinstance(env, dict) or not env.get('PROJECT_DIR') or any(not isinstance(v, str) for v in env.values()):
             raise ValueError('无效的项目配置快照')
-        if project and project_id(project) != project_id(env['PROJECT_DIR']):
+        if project and canonical_project(project) != canonical_project(env['PROJECT_DIR']):
             raise ValueError('指定项目与配置快照不一致')
         return env
     return ProjectStore(env_file).load(project)

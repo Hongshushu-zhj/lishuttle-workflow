@@ -111,7 +111,9 @@ class RuntimeLifecycleTests(unittest.TestCase):
             tree = real_tree(*args, **kwargs)
             stream = tree.proc.stdout
             class BadStream:
-                def __iter__(self):
+                def __init__(self):
+                    self.buffer = self
+                def read1(self, size):
                     raise OSError('fixture log broken')
                 def close(self):
                     stream.close()

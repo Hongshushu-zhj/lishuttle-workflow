@@ -53,7 +53,7 @@
     const pending = facts.pending || {}, runtime = facts.runtime || {};
     const assembled = state.assembled;
     const assemblyCurrent = !!assembled && assembled.fingerprint === state.fingerprint;
-    const preflightCurrent = assemblyCurrent && !!state.preflight &&
+    const preflightCurrent = !pending.xmlDirty && !pending.csvDirty && assemblyCurrent && !!state.preflight &&
       state.preflight.revision === state.revision &&
       state.preflight.contentRevision === state.contentRevision &&
       state.preflight.fingerprint === state.fingerprint;

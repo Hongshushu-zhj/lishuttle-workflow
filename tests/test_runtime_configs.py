@@ -1,5 +1,4 @@
 """Existing runtime XML is discovered and described without rewriting it."""
-import hashlib
 import os
 from pathlib import Path
 import sys
@@ -43,7 +42,8 @@ class RuntimeConfigTests(unittest.TestCase):
         self.assertEqual(value['schema'], path.name)
         self.assertEqual(value['runtime_name'], 'actual-task')
         self.assertEqual(value['scene'], 'indoor')
-        self.assertEqual(value['revision'], hashlib.sha256(before[0]).hexdigest())
+        self.assertTrue(value['revision'])
+        self.assertEqual(value['revision'], runtime_configs.describe_runtime_config(self.env, path.name)['revision'])
         self.assertEqual(Path(value['file']), path)
         self.assertEqual(Path(value['out_dir']), (self.bin / '../actual-output/actual-task').resolve())
         self.assertEqual(Path(value['engineering_file']), self.bin / 'inputs/cells.csv')
@@ -68,7 +68,7 @@ class RuntimeConfigTests(unittest.TestCase):
         self.assertTrue(values['handwritten.xml']['valid'])
         self.assertFalse(values['broken.xml']['valid'])
         self.assertTrue(values['broken.xml']['reason'])
-        self.assertEqual(values['broken.xml']['revision'], hashlib.sha256(b'<RuntimeSchema').hexdigest())
+        self.assertFalse(values['broken.xml']['loadable'])
         self.assertTrue(values['broken.xml']['modified'])
         self.assertEqual(Path(listed['directory']), self.runtime)
         self.assertEqual(listed['scope'], runtime_configs.runtime_scope(self.env))

@@ -32,14 +32,20 @@ function syncWorkflow(reason) {
 function markWorkflowAssembled(job) {
   S.assemblyUnconfirmed=false;
   S.workflow = WorkflowState.markAssembled(syncWorkflow(), job);
+  $('preflight-report').textContent='尚未检查已保存的输入';
   refreshWorkflow();
+  if (S.checkPresetEpoch === S.projectEpoch && S.checkPresetEpoch != null) {
+    S.checkPresetEpoch = null;
+    scheduleSavedPreflight();
+  }
 }
 function markWorkflowPreflight(report) {
   S.workflow = WorkflowState.markPreflight(syncWorkflow(), report);
   refreshWorkflow();
 }
-function workflowContentChanged(reason) {
+function workflowContentChanged(reason, checkSaved = false) {
   S.workflow = WorkflowState.contentChanged(syncWorkflow(), reason);
+  if (checkSaved && S.job) scheduleSavedPreflight();
   refreshWorkflow();
 }
 function workflowStatus() {
@@ -80,6 +86,8 @@ function refreshWorkflow() {
   });
   const buttons={compile:'btn-build',assemble:'btn-render',preflight:'btn-preflight',run:'btn-run',cancel:'btn-stop'};
   Object.entries(buttons).forEach(([key,id])=>{ const node=$(id), action=status.actions[key]; node.disabled=action.disabled; node.title=action.reason; });
+  if ($('btn-build-run')) $('btn-build-run').disabled = status.actions.compile.disabled || !!buildRunBlocker();
+  if (S.buildRun && $('btn-stop')) $('btn-stop').disabled = false;
   [['build','compile'],['assembly','assemble'],['check','preflight'],['run','run']].forEach(([id,key])=>{
     $(''+id+'-action-reason').textContent=(id === 'build' && selectedBuildStatus()?.built && !S.runtime?.busy ? '可直接使用已识别程序。' : '') + (status.actions[key].reason || ({build:'可编译所选配置，或继续使用匹配的已有程序',assembly:'输入已准备，可以装配',check:'可以检查当前配置',run:'本次检查通过，可以启动'})[id]);
   });
@@ -93,8 +101,14 @@ function refreshWorkflow() {
   $('assembly-summary').textContent=!S.job ? '尚未加载或装配运行配置' : status.assemblyCurrent
     ? `${S.job.mode === 'existing' ? '已加载' : '已装配'}：${S.job.schema} · XML name=${S.job.name} · ${S.job.func} · 任务 ${S.job.taskId}`
     : `先前装配：${S.job.schema}；输入已改变，请重新装配`;
-  if (S.workflow.preflight && !status.preflightCurrent) $('preflight-report').textContent='检查已过期：'+(S.workflow.staleReason || '输入内容已变化')+'。请重新检查。';
+  if (!S.job) $('preflight-report').textContent='请选择运行配置后检查';
+  else if (S.xmlDirty || S.csvDirty || (S.projectDraft?.PRESET || '') !== (S.projectConfig?.PRESET || '')) $('preflight-report').textContent='尚未检查当前修改';
+  else if (S.workflow.preflight && !status.preflightCurrent) $('preflight-report').textContent='检查已过期：'+(S.workflow.staleReason || '输入内容已变化')+'。请重新检查。';
+  else if (status.preflightCurrent && $('preflight-report').textContent === '尚未检查当前修改') showPreflight(S.workflow.preflight.report);
+  else if (!status.preflightCurrent && $('preflight-report').textContent === '尚未检查当前修改') $('preflight-report').textContent='尚未检查已保存的输入';
+  if (typeof Workbench !== 'undefined') Workbench.update();
   refreshActiveStage();
+  runQueuedPreflight();
   refreshRuntimeConfigActions();
   return status;
 }
@@ -105,6 +119,7 @@ function refreshActiveStage() {
   });
 }
 function focusStage(id) {
+  if (typeof Workbench !== 'undefined' && Workbench.focusStage(id)) return;
   const stage=$('stage-'+id); if (!stage) return;
   stage.open=true; S.activeStage=id; refreshActiveStage();
   stage.scrollIntoView?.({behavior:'smooth',block:'start'});
@@ -125,6 +140,10 @@ function toast(msg, ok = true) {
 /* ---------------- 初始化 ---------------- */
 
 async function init() {
+  if (typeof customElements === 'undefined') Workbench.init();
+  else if (!customElements.get('task-workbench')) customElements.define('task-workbench', class extends HTMLElement {
+    connectedCallback() { Workbench.init(); }
+  });
   const st = await get("state");
   if (st.error) return toast(st.error, false);
   applyProjectState(st);
@@ -203,6 +222,7 @@ function bindActions() {
   $("btn-render").onclick = doRender;
   $("btn-cleanup-preview").onclick = previewCleanup;
   $("btn-run").onclick = doRun;
+  $("btn-build-run").onclick = doBuildAndRun;
   $("btn-preflight").onclick = doPreflight;
   $("btn-stop").onclick = stopCurrentOperation;
   $("btn-export-log").onclick = exportRunLog;
@@ -225,7 +245,7 @@ function bindActions() {
   $("btn-csv-save").onclick = saveCsv;
   $("btn-csv-col").onclick = setColumn;
   $("btn-results").onclick = loadResults;
-  $("btn-open-dir").onclick = () => post("open_folder", { path: lastResultsDir || "" });
+  $("btn-open-dir").onclick = () => openResultDirectory("results");
   document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => switchTab(b));
 }
 

@@ -1,6 +1,7 @@
 """Local build choices, artifact discovery and actionable setup requirements."""
 from pathlib import Path
 
+from cmake_model import inspect_build
 from project_detection import detect_project_config
 
 BUILD_FIELDS = ('PRESET', 'BUILD_SUBDIR', 'INSTALL_SUBDIR', 'EXE_NAME', 'DLL_SRC')
@@ -16,22 +17,14 @@ def preset_mode(preset):
 
 
 def executable_name(env):
-    if not env.get('PROJECT_DIR') or not env.get('BUILD_SUBDIR'):
-        return ''
-    binary = Path(env['PROJECT_DIR']) / env['BUILD_SUBDIR'] / 'Bin'
-    names = sorted(path.name for path in binary.glob('*.exe') if path.is_file())
-    expected = env.get('EXE_NAME', '')
-    if expected and expected in names:
-        return expected
-    if 'lishuttle.exe' in names:
-        return 'lishuttle.exe'
-    return names[0] if len(names) == 1 else ''
+    return inspect_build(env)['executable']
 
 
 def describe_build(env):
     result = dict(presets={}, modes={'debug': [], 'release': []}, selected=env.get('PRESET', ''),
                   selected_mode='', directory_exists=False, built=False, executable='', build_dir='', warnings=[])
     if not env.get('PROJECT_DIR') or not Path(env['PROJECT_DIR']).is_dir():
+        result.update(inspect_build(env))
         return result
     detection = detect_project_config(env, machine={})
     result['warnings'] = detection['warnings']
@@ -52,8 +45,7 @@ def describe_build(env):
         path = Path(env['PROJECT_DIR']) / subdir
         result['build_dir'] = path.as_posix()
         result['directory_exists'] = path.is_dir()
-        result['executable'] = executable_name(env)
-        result['built'] = bool(result['executable'])
+    result.update(inspect_build(env, selected))
     return result
 
 
@@ -63,6 +55,8 @@ def prepare_build(env, preset):
     if not entry:
         raise ValueError('未找到可用于 Debug/Release 的 Windows x64 Ninja 预设，请检查项目 CMakePresets.json')
     values = {key: entry['values'].get(key, '') for key in BUILD_FIELDS}
+    if preset == env.get('PRESET') and status['built'] and status['model_available']:
+        values['EXE_NAME'] = status['executable']
     defaults = {item['values'].get('DLL_SRC') for item in status['presets'].values()}
     if env.get('DLL_SRC') and env['DLL_SRC'] not in defaults:
         values['DLL_SRC'] = env['DLL_SRC']

@@ -406,16 +406,16 @@ async function prepareAssembly() {
     path_overrides: collectLocalPaths(),
     previous_schema: S.job?.schema || '',
   };
-  if (reuse) {
+  if (reuse || S.confirmedAssembly) {
     invalidateSchemaPreview();
     const revision = schemaPreviewRevision;
     const context = schemaPreviewContext();
     let p;
-    try { p = await post("preview_render", body); }
+    try { p = await post(S.confirmedAssembly ? "preview_assembly" : "preview_render", body); }
     catch (error) { if (revision === schemaPreviewRevision) toast(`预览失败：${error.message}，请重新预览`, false); return; }
     if (revision !== schemaPreviewRevision || context !== schemaPreviewContext()) return;
-    if (p.error) return setupError(p);
-    $("schema-preview-text").textContent =
+    if (p.error || (S.confirmedAssembly && !p.preview_id)) return setupError({error:p.error || "未取得装配预览编号，请重新预览"});
+    $("schema-preview-text").textContent = (p.files ? assemblyFileList(p) + "\n\n" : "") +
       `源文件：${p.source}\n目标文件：${p.destination}\n任务 name：${p.runtime_name}\n实际输出目录：${p.out_dir}\n` +
       `覆盖已有目标前备份为 .bak。源文件保持不变。\n\n` +
       `确认后自动补齐当前项目 ThirdPart 基础运行资源，保留已存在文件。\n\n` +
@@ -423,7 +423,7 @@ async function prepareAssembly() {
       p.changes.map(c => `${c.tag}\n  原：${c.old || "（空）"}\n  新：${c.new || "（空）"}`).join("\n") +
       (p.warnings.length ? "\n\n提示：\n" + p.warnings.join("\n") : "");
     $("schema-preview").classList.remove("hidden");
-    const record = {revision, context, body:JSON.parse(JSON.stringify(body)), token:p.token};
+    const record = {revision, context, body:JSON.parse(JSON.stringify(body)), token:p.token, preview_id:p.preview_id};
     schemaPreview = record;
     refreshSchemaApplyState();
     $('btn-apply-schema').onclick = async () => {
@@ -435,7 +435,7 @@ async function prepareAssembly() {
       schemaSubmissionPending = true;
       refreshWorkflow();
       try {
-        const outcome = await submitRender({...record.body, preview_token:record.token}, record);
+        const outcome = await submitRender({...record.body, preview_token:record.token, preview_id:record.preview_id}, record);
         if (['applied','preview_stale','outcome_unknown'].includes(outcome.status) && schemaPreview === record)
           invalidateSchemaPreview();
       } finally {
@@ -456,10 +456,10 @@ async function submitRender(body, previewRecord = null) {
   if(S.workflow) S.workflow={...S.workflow,assembled:null,preflight:null,staleReason:'装配结果尚未确认，请完成装配后再运行'};
   refreshWorkflow();
   let r;
-  try { r = await post("render", body); }
+  try { r = body.preview_id ? await commitAssembly(body.preview_id) : await post("render", body); }
   catch (error) {
-    toast(`装配请求中断，结果待核对：${error.message}。请核对状态并重新预览后再确认`, false);
-    return {status:'outcome_unknown'};
+    toast(`装配请求中断，结果待核对：${error.message}。${body.preview_id ? '可再次点击确认装配，查询本次提交结果' : '请核对状态并重新预览后再确认'}`, false);
+    return {status:body.preview_id ? 'retryable_error' : 'outcome_unknown'};
   }
   if (epoch !== S.projectEpoch || sentContext !== schemaPreviewContext() || (previewRecord && !schemaPreviewCurrent(previewRecord))) return {status:'preview_stale'};
   const ro = $("render-output");
@@ -478,7 +478,8 @@ async function submitRender(body, previewRecord = null) {
   if (r.error) {
     if (r.code === 'RUNTIME_BUSY' && !r.runtime) applyRuntimeState({...S.runtime, busy:true});
     setupError(r);
-    return {status:r.code === 'PREVIEW_STALE' ? 'preview_stale' : r.code === 'RUNTIME_BUSY' ? 'runtime_busy' : 'retryable_error'};
+    if (r.code === 'PREVIEW_STALE' || (body.preview_id && !assemblyCanRetry(r))) return {status:'preview_stale'};
+    return {status:r.code === 'RUNTIME_BUSY' ? 'runtime_busy' : 'retryable_error'};
   }
   if (!r.schema_ok || r.generated !== true || !['ready','missing_inputs'].includes(r.render_status)) {
     toast("渲染失败：本次运行单生成未确认，请看下方输出", false);

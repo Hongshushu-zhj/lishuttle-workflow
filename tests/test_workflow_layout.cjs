@@ -40,3 +40,8 @@ for (const id of ['run-console','btn-stop','btn-export-log']) { inside(id, 'oper
 assert.match(get('schema-apply-status').attrs, /role="status"/);
 assert.match(html, /<script src="app.js"><\/script>/);
 console.log('workflow layout: six ordered stages, unique controls, shared operation panel passed');
+
+inside('view-wizard','context-bar'); inside('view-workbench','context-bar');
+for (const id of ['desk-resources','desk-editor','desk-review']) inside(id,'workbench');
+inside('desk-project','context-bar'); inside('log-channel','operation-panel'); inside('log-filter','operation-panel');
+inside('log-keyword','operation-panel'); inside('channel-console','operation-panel');

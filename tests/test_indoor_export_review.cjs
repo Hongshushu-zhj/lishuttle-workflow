@@ -36,6 +36,17 @@ test('开启成功后参数搜索或范围重绘保留最新源码状态和版�
   assert.equal(f.$('btn-enable-indoor-building').disabled,true);
 });
 
+test('修改室内导出源码后立即重新显示当前构建状态',async()=>{
+  const f=fixture(); let renders=0;
+  f.S.buildWorkflow={build_state:'ready',selected:'local'};
+  f.context.renderBuildControls=()=>{renders++;};
+  f.context.response={...f.info,enabled:true,ok:true,changed:true,build_status:{build_state:'stale',is_build_stale:true}};
+  await f.run('enableIndoorBuildingExport()');
+  assert.equal(f.S.buildWorkflow.build_state,'stale');
+  assert.equal(f.S.buildWorkflow.selected,'local');
+  assert.equal(renders,1);
+});
+
 test('开启请求期间同项目参数重绘不会丢弃成功响应',async()=>{
   const f=fixture();let release;
   f.context.post=()=>new Promise(resolve=>release=resolve);

@@ -6,7 +6,7 @@ const element = id => {
   if (!nodes.has(id)) nodes.set(id, {value:'', innerHTML:'', textContent:'', style:{}, setAttribute(){}, querySelectorAll(){return [];}, classList:{add(){},remove(){}}});
   return nodes.get(id);
 };
-const context = vm.createContext({document:{getElementById:element}, setTimeout(){}});
+const context = vm.createContext({document:{getElementById:element}, confirm:()=>true, setTimeout(){}});
 vm.runInContext(require('./frontend_source.cjs')().replace(/init\(\);\s*$/, ''), context);
 vm.runInContext(`
 renderCities = cities => { S.cities = cities; };

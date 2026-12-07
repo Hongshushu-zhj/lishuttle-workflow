@@ -75,6 +75,25 @@ context.fetch=async(url,options)=>{
   assert.equal(element('btn-apply-schema').disabled,true);
   assert.equal(run('S.job.schema'),'job.xml');
   assert.equal(assembled,1,'valid generation with missing inputs still confirms assembly');
+  const commits=[];
+  let previews=0;
+  run('S.confirmedAssembly=true');
+  context.fetch=async(url,options)=>{
+    const payload=JSON.parse(options.body);
+    if(url.endsWith('preview_assembly')) {
+      previews++;
+      return {json:async()=>({preview_id:'sample-preview',files:[],changes:[],warnings:[]})};
+    }
+    assert.ok(url.endsWith('commit_assembly')); commits.push(payload);
+    if(commits.length===1) throw Error('连接中断');
+    return {json:async()=>({schema_ok:true,generated:true,render_status:'ready',schema_name:'job.xml',func:'pl',task_id:'1',out_dir:'/out'})};
+  };
+  await run('doRender()'); await element('btn-apply-schema').onclick();
+  assert.equal(element('btn-apply-schema').disabled,false,'confirmation can retry a lost response');
+  await element('btn-apply-schema').onclick();
+  assert.equal(previews,1); assert.equal(commits.length,2);
+  assert.ok(commits[0].request_id); assert.deepEqual(commits[1],commits[0]);
+  assert.equal(assembled,2);
   console.log('PASS: assembly preview validity, busy/idle races, retry, stale token, network recovery and duplicate guard');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 

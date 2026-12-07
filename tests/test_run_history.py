@@ -1,5 +1,4 @@
 from pathlib import Path
-import hashlib
 import importlib
 import json
 import os
@@ -43,11 +42,20 @@ class RunHistoryTests(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def result(self, *paths, digest=None):
+    def result(self, *paths):
         return {'verdict': 'success', 'artifacts': {'status': 'valid', 'checked': [
-                    {'path': str(p), 'size': p.stat().st_size,
-                     'sha256': digest or hashlib.sha256(p.read_bytes()).hexdigest()} for p in paths]},
+                    {'path': str(p), 'size': p.stat().st_size} for p in paths]},
                 'files': [{'path': str(p), 'rel': p.name, 'size': p.stat().st_size} for p in paths]}
+
+    def test_checked_schema_preserves_bom_and_rejects_bom_only_change(self):
+        schema = self.artifact('task.xml', b'\xef\xbb\xbf<RuntimeSchema/>')
+        context = dict(schema_path=str(schema), schema_text='<RuntimeSchema/>', schema_bom=True)
+        archived = self.history.create(821, 'fixture', context, [], str(self.root))
+        self.assertEqual(Path(archived['snapshots'][0]['archive_path']).read_bytes(), schema.read_bytes())
+        schema.write_bytes(b'<RuntimeSchema/>')
+        changed = self.history.create(822, 'fixture', context, [], str(self.root))
+        self.assertTrue(changed['snapshot_issues'])
+        self.assertFalse(changed['snapshots'])
 
     def test_reading_missing_store_does_not_create_directory(self):
         self.assertIsNone(self.history.get(123))
@@ -87,7 +95,8 @@ class RunHistoryTests(unittest.TestCase):
         self.fixture()
         product = self.artifact()
         result = self.result(product)
-        record = self.history.finish(123, 'done', 0, result)
+        checked = self.artifact('checked.dat', product.read_bytes())
+        record = self.history.finish(123, 'done', 0, result, validated={str(product): checked})
         result['verdict'] = 'tampered'
         self.assertEqual(record['archive']['status'], 'complete')
         self.assertEqual(Path(record['archive']['dir']), self.history_root / '123')
@@ -96,32 +105,58 @@ class RunHistoryTests(unittest.TestCase):
         self.assertEqual(Path(record['archive']['files'][0]['archive_path']).read_bytes(), b'valid product')
         self.assertTrue(product.exists())
         self.assertEqual(self.history.current(123)['status'], 'matched')
-        product.write_bytes(b'new result')
+        product.write_bytes(b'other product')
         self.assertEqual(self.history.current(123)['status'], 'changed')
         product.unlink()
         self.assertEqual(self.history.current(123)['status'], 'missing')
         self.assertEqual(self.history.get(123)['result']['verdict'], 'success')
 
-    def test_archive_hash_mismatch_never_claims_complete(self):
+    def test_same_size_rewrite_after_validation_is_not_archived(self):
         self.fixture()
         product = self.artifact()
-        record = self.history.finish(123, 'done', 0, self.result(product, digest='0' * 64))
+        checked = self.artifact('checked.dat', b'other product')
+        record = self.history.finish(123, 'done', 0, self.result(product), validated={str(product): checked})
+        self.assertNotIn('archive_path', record['archive']['files'][0])
         self.assertEqual(record['archive']['status'], 'incomplete')
         self.assertTrue(record['archive']['issues'])
         self.assertEqual(record['result']['verdict'], 'success')
         self.assertNotEqual(self.history.current(123)['status'], 'matched')
 
-    def test_archive_checksum_cannot_substitute_for_validation_checksum(self):
+    def test_archive_without_checked_copy_cannot_confirm_current_content(self):
         self.fixture()
         product = self.artifact(data=b'replaced before archive')
         report = {'verdict': 'success', 'files': [{'path': str(product), 'rel': product.name}],
                   'artifacts': {'status': 'valid', 'checked': [{'path': str(product)}]}}
         record = self.history.finish(123, 'done', 0, report)
         self.assertEqual(record['archive']['status'], 'complete')
-        self.assertTrue(record['archive']['files'][0]['sha256'])
-        self.assertEqual(self.history.current(123)['status'], 'unconfirmed',
-                         '归档时产生的摘要不能冒充当时验证摘要')
+        self.assertNotIn('verified_copy', record['archive']['files'][0])
+        self.assertEqual(self.history.current(123)['status'], 'unconfirmed')
         self.assertEqual(self.history.current(123)['files'][0]['status'], 'unconfirmed')
+
+    def test_legacy_record_remains_readable_without_confirming_current_product(self):
+        self.fixture()
+        product = self.artifact()
+        record = self.history.finish(123, 'done', 0, self.result(product))
+        entry = record['archive']['files'][0]
+        entry['sha256'] = entry['expected_sha256'] = 'legacy-field'
+        self.history._write(record)
+        reopened = history_module.RunHistory(self.history_root)
+        self.assertEqual(reopened.output(123)['result']['verdict'], 'success')
+        self.assertEqual(reopened.current(123)['status'], 'unconfirmed')
+
+    def test_modified_or_external_archive_cannot_confirm_current_product(self):
+        self.fixture()
+        product = self.artifact()
+        checked = self.artifact('checked.dat', product.read_bytes())
+        record = self.history.finish(123, 'done', 0, self.result(product), validated={str(product): checked})
+        entry = record['archive']['files'][0]
+        archive = Path(entry['archive_path'])
+        archive.write_bytes(b'other product')
+        os.utime(archive, ns=(archive.stat().st_atime_ns, entry['verified_copy']['mtime_ns'] + 1000000))
+        self.assertEqual(self.history.current(123)['status'], 'unconfirmed')
+        entry.update(archive_path=str(checked), verified_copy=history_module._archive_stamp(checked))
+        self.history._write(record)
+        self.assertEqual(self.history.current(123)['status'], 'unconfirmed')
 
     def test_archive_missing_product_keeps_conclusion_and_marks_incomplete(self):
         self.fixture()
@@ -198,12 +233,15 @@ class RunHistoryTests(unittest.TestCase):
         binary = self.root / 'bin'
         binary.mkdir()
         old = binary / 'uplan.log'
-        old.write_text('earlier run', encoding='utf-8')
+        old.write_text('last run', encoding='utf-8')
         self.fixture()
         unchanged = self.history.finish(123, 'done', 0, {'verdict': 'unconfirmed'})
         self.assertFalse([f for f in unchanged['archive']['files'] if f['kind'] == 'engine_log'])
+        self.assertFalse((self.history_root / '123/inputs/.previous-log-0').exists())
         self.fixture(124)
+        before = old.stat()
         old.write_text('this run', encoding='utf-8')
+        os.utime(old, ns=(before.st_atime_ns, before.st_mtime_ns))
         changed = self.history.finish(124, 'done', 0, {'verdict': 'unconfirmed'})
         logs = [f for f in changed['archive']['files'] if f['kind'] == 'engine_log']
         self.assertEqual(len(logs), 1)
@@ -249,9 +287,9 @@ class RunHistoryTests(unittest.TestCase):
         with patch.object(Path, 'unlink', side_effect=PermissionError('cleanup locked')), \
                 warnings.catch_warnings():
             warnings.simplefilter('error', RuntimeWarning)
-            fingerprint = self.history._copy_file(source, target)
+            info = self.history._copy_file(source, target)
         self.assertEqual(target.read_bytes(), source.read_bytes())
-        self.assertEqual(fingerprint['sha256'], hashlib.sha256(source.read_bytes()).hexdigest())
+        self.assertEqual(info['size'], len(source.read_bytes()))
 
     def test_list_is_project_filtered_newest_first_and_paginated(self):
         self.fixture(123, 'first')
@@ -281,6 +319,94 @@ class RunHistoryTests(unittest.TestCase):
         metadata.write_text(json.dumps(misdirected), encoding='utf-8')
         self.assertIsNone(self.history.get(123))
         self.assertEqual(self.history.get(124), original)
+
+
+class HistoryComparisonTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name); self.project = self.root/'project'; self.project.mkdir()
+        self.store = history_module.RunHistory(self.root/'history')
+        self.before = b'<RuntimeSchema name="before"><Group><Value>A</Value><Value>B</Value></Group><Removed>1</Removed></RuntimeSchema>'
+        self.after = b'<RuntimeSchema name="current"><Group><Value>A</Value><Value>C</Value></Group><Added>1</Added></RuntimeSchema>'
+        self.schema = self.root/'current.xml'; self.schema.write_bytes(self.after)
+        self.out = self.root/'out'; self.out.mkdir(); self.pred = self.out/'pred/7'; self.pred.mkdir(parents=True)
+        self.context = dict(project=str(self.project), schema_name='old.xml',func='pred',task_id='7',task_name='before',out_dir=str(self.out),pred_dir=str(self.pred),project_config={'PRESET':'old'})
+        self.env = dict(PROJECT_DIR=str(self.project), PRESET='current', BUILD_SUBDIR='out')
+        self.selection = dict(schema='current.xml',func='predindoor',task_id='8')
+        for sid in (42,43):
+            d = self.store.root/str(sid); (d/'inputs').mkdir(parents=True)
+            inputs = []
+            if sid == 42:
+                path=d/'inputs/schema.xml';path.write_bytes(self.before);inputs.append(dict(kind='schema',archive_path=str(path)))
+            record=dict(version=1,sid=sid,status='done',context=self.context,archive={},snapshots=inputs)
+            (d/'session.json').write_text(json.dumps(record),encoding='utf-8')
+
+    def test_scoped_archive_nested_changes_and_missing_archive(self):
+        from run_history import compare_xml
+        self.assertEqual(self.store.archived_schema(42,self.project),self.before)
+        changes=compare_xml(self.before,self.after)
+        self.assertEqual([(c['path'],c['action']) for c in changes], [('/RuntimeSchema/@name','changed'),('/RuntimeSchema/Group[1]/Value[2]','changed'),('/RuntimeSchema/Removed[1]','removed'),('/RuntimeSchema/Added[1]','added')])
+        first = compare_xml(b'<RuntimeSchema/>',b'<RuntimeSchema><Value>1</Value></RuntimeSchema>')
+        self.assertEqual([(item['path'],item['action']) for item in first],[('/RuntimeSchema/Value[1]','added')])
+        self.assertIsNone(self.store.archived_schema(43,self.project))
+        with self.assertRaises(ValueError): self.store.archived_schema(42,self.root/'other')
+
+    def test_replay_confirmation_pins_schema_and_cannot_be_reused(self):
+        from server import Api
+        import core
+        from contextlib import nullcontext
+        saved = []
+        def start(schema,func,task_id,launch_guard=None):
+            self.assertEqual((schema,func,task_id),('current.xml','predindoor','8'))
+            context = {'schema_path':str(self.schema),'schema_text':self.after.decode()}
+            with launch_guard(context):
+                self.assertEqual(context['rerun_of'],42)
+                saved.append(len(saved)+44); return saved[-1],'engine.exe'
+        with patch.object(core,'load_env',return_value=self.env), patch.object(core,'schema_path',return_value=str(self.schema)), patch.object(core.RUNNER,'history',self.store), patch.object(core,'start_lishuttle',side_effect=start), patch.object(core.RUNNER,'output',return_value={}), patch.object(core.RUNTIME,'operation',return_value=nullcontext(None)), patch.object(core.RUNTIME,'acquire_resources'):
+            first=Api.history_compare(dict(self.selection,sid=42)); self.assertTrue(first['ok'],first)
+            self.assertTrue(any(c['field']=='PRESET' for c in first['changes']))
+            body=dict(self.selection,history_sid=42,rerun_id=first['rerun_id'])
+            self.assertEqual(Api.run(body)['sid'],44)
+            self.assertEqual(Api.run(body)['code'],'RERUN_CHANGED')
+            another=Api.history_compare(dict(self.selection,sid=42)); self.schema.write_bytes(self.after+b' ')
+            self.assertEqual(Api.run(dict(body,rerun_id=another['rerun_id']))['code'],'RERUN_CHANGED')
+            self.assertEqual(saved,[44]); self.assertEqual(self.store.archived_schema(42,self.project),self.before)
+
+    def test_missing_archive_is_reported_and_failed_current_check_blocks_rerun(self):
+        import core
+        from server import Api
+        from contextlib import nullcontext
+        issue=dict(severity='error',message='当前工参不存在')
+        with patch.object(core,'load_env',return_value=self.env), patch.object(core,'schema_path',return_value=str(self.schema)), patch.object(core.RUNNER,'history',self.store), patch.object(core,'start_lishuttle',side_effect=core.PreflightRejected({'issues':[issue]})), patch.object(core.RUNTIME,'operation',return_value=nullcontext(None)), patch.object(core.RUNTIME,'acquire_resources'):
+            preview = Api.history_compare(dict(self.selection,sid=43))
+            self.assertFalse(preview['archive_available'])
+            self.assertEqual(preview['parameters'],[])
+            response = Api.run(dict(self.selection,history_sid=43,rerun_id=preview['rerun_id']))
+            self.assertEqual(response['code'],'PREFLIGHT_FAILED')
+            self.assertNotIn('sid',response)
+            self.assertEqual(self.store.project_record(43,self.project)['status'],'done')
+
+    def test_result_directories_allow_only_project_and_session(self):
+        import core
+        with patch.object(core.RUNNER,'history',self.store):
+            self.assertEqual(core.session_directory(42,self.project,'results'),self.pred)
+            self.assertEqual(core.session_directory(42,self.project,'archive'),self.store.root/'42')
+            with self.assertRaises(ValueError): core.session_directory(42,self.root/'other','results')
+            with self.assertRaises(ValueError): core.session_directory(42,self.project,'../out')
+
+    def test_open_api_does_not_accept_the_client_path(self):
+        import core
+        from server import Api
+        from unittest.mock import Mock
+        launcher = Mock()
+        with patch.object(core.RUNNER,'history',self.store), patch.object(core,'load_env',return_value=self.env), patch.object(os,'startfile',launcher,create=True):
+            result = Api.open_result_directory(dict(sid=42,kind='results',path=str(self.root)))
+            self.assertTrue(result['ok'],result)
+            launcher.assert_called_once_with(str(self.pred))
+            self.assertFalse(Api.open_result_directory(dict(kind='archive',path=str(self.root)))['ok'])
+            self.assertFalse(Api.open_folder(dict(path=str(self.root)))['ok'])
+            launcher.assert_called_once()
+
 
 
 if __name__ == '__main__':

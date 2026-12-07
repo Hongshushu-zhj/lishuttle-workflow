@@ -39,6 +39,18 @@ class HistoryApiTests(unittest.TestCase):
         self.assertIs(ROUTES[('GET', 'history')], Api.history)
         self.assertTrue(page['runs'][0]['historical'])
 
+    @unittest.skipUnless(sys.platform == 'win32', 'requires Windows project paths')
+    def test_history_matches_equivalent_windows_project_paths(self):
+        project = self.root / 'Project A'
+        self.record(10, project=str(project))
+        self.record(11, project=str(self.root / 'Project AB'))
+        self.record(12, project='')
+        self.record(13, project=str(project) + '\0')
+        with patch.object(core, 'load_env', return_value={'PROJECT_DIR': project.as_posix().lower()}):
+            page = Api.history({})
+        self.assertEqual(page['total'], 1)
+        self.assertEqual([run['sid'] for run in page['runs']], [10])
+
     def test_logs_page_after_service_restart_and_unknown_session_is_explicit(self):
         self.record(10)
         page = Api.output({'sid': ['10'], 'since': ['0'], 'limit': ['1']})
@@ -56,13 +68,16 @@ class HistoryApiTests(unittest.TestCase):
         self.assertEqual(page['runs'][0]['result']['verdict'], 'unconfirmed')
         self.assertEqual(page['runs'][0]['archive']['status'], 'incomplete')
 
-    def test_history_results_never_resolve_current_project(self):
-        self.record(10)
-        with patch.object(core, 'load_env', side_effect=AssertionError('must use pinned context')):
+    def test_history_results_use_pinned_context_only_for_current_project(self):
+        project = self.root / 'project-a'
+        self.record(10, project=str(project))
+        with patch.object(core, 'load_env', return_value={'PROJECT_DIR': project.as_posix()}):
             report = Api.results({'sid': ['10']})
         self.assertEqual(report['historical_verdict'], 'success')
-        self.assertEqual(report['context']['project'], 'project-a')
+        self.assertEqual(report['context']['project'], str(project))
         self.assertEqual(report['current_files']['status'], 'unconfirmed')
+        with patch.object(core, 'load_env', return_value={'PROJECT_DIR': str(self.root / 'project-b')}):
+            self.assertEqual(Api.results({'sid': ['10']})['code'], 'SESSION_NOT_FOUND')
 
     def test_external_instance_is_visible_and_its_session_cannot_be_stopped(self):
         from resource_lock import ResourceLease

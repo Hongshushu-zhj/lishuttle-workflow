@@ -168,5 +168,18 @@ class EngineeringFormatTests(unittest.TestCase):
         self.assertTrue(any(issue[:2] == ('error', 'ENGINEERING_HEADER_COUNT') for issue in issues), issues)
 
 
+class GridValidationTests(unittest.TestCase):
+    def test_ranges_follow_actual_column_positions_and_scene(self):
+        from engineering_format import validation_rules, validate_value
+        indoor = validation_rules({'x': 7, 'y': 5, 'Tilt': 2}, True)
+        for index in (7, 5, 2): validate_value('-3000.25', indoor[index], 0)
+        self.assertTrue(indoor[2]['tilt'])
+        rules = validation_rules({'Longitude': 4, 'Latitude': 1, 'Azimuth': 2}, False)
+        for idx, low, high in [(4,-180,180),(1,-90,90),(2,0,360)]:
+            for value in (low, high): validate_value(str(value), rules[idx], 0)
+            for value in (low-1, high+1, 'NaN', '1e999', '0x10', ''):
+                with self.subTest(value=value), self.assertRaises(ValueError): validate_value(str(value), rules[idx], 0)
+
+
 if __name__ == '__main__':
     unittest.main()

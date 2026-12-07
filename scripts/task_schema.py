@@ -161,7 +161,7 @@ def local_path_values(table, root, strict=True):
     return values
 
 
-def render_existing(table):
+def render_existing(table, *, include_token=True):
     source = table['SCHEMA_SOURCE']
     text, root = read_runtime(source)
     schema_name = root.get('name', '')
@@ -210,4 +210,4 @@ def render_existing(table):
             'engineering_file': values.get('EngineeringFilePath', root.findtext('EngineeringFilePath') or ''),
             'scene_settings_file': values.get('SceneSettingsPath', root.findtext('SceneSettingsPath') or ''),
             'drivetest_dir': values.get('DriverTestFileDictionaryPath', root.findtext('DriverTestFileDictionaryPath') or ''),
-            'token': hashlib.sha256((os.path.abspath(source) + '\0' + rendered).encode('utf-8')).hexdigest()}
+            'token': hashlib.sha256((os.path.abspath(source) + '\0' + rendered).encode('utf-8')).hexdigest() if include_token else None}

@@ -14,6 +14,8 @@ function runtimeConfigGuard({internal = false} = {}) {
 }
 
 function clearRuntimeEvidence() {
+  if (typeof Workbench !== 'undefined') Workbench.clearLogs();
+  S.closeConsoleTransport?.();
   S.sid = 0; S.since = 0; S.resultSid = 0; S.resultContext = null;
   S.runVerdict = null; S.runFingerprint = null; S.consoleHistorical = false;
   S.consoleAttachment = (S.consoleAttachment || 0) + 1;
@@ -21,6 +23,8 @@ function clearRuntimeEvidence() {
   if (S.historyPollTimer) clearInterval(S.historyPollTimer);
   S.historyPollTimer = null;
   lastResultsDir = ''; lastArchiveDir = '';
+  if (typeof clearHistoryComparison === 'function') clearHistoryComparison();
+  if (typeof showBusinessCard === 'function') showBusinessCard(null);
   ['run-console','run-outcome','result-validation','result-log'].forEach(id => $(id).textContent = '');
   $('result-files').innerHTML = '';
   ['run-status','result-status'].forEach(id => $(id).classList.add('hidden'));
@@ -71,6 +75,12 @@ function setRuntimeConfigMode(mode) {
   renderRuntimeConfigMode(); refreshWorkflow();
 }
 
+function assemblyFileList(report) {
+  return (report.files || []).map(f=>`${f.action}：${f.path}（${f.reason}）`).join('\n');
+}
+function currentAssemblySelection(schema) {
+  return JSON.stringify([S.projectEpoch,S.profileRevision,S.machineRevision,S.runtimeCatalog?.scope,$('runtime-config-mode').value,schema,S.func,$('task-id').value]);
+}
 function runtimeConfigEntry() {
   return S.runtimeCatalog?.configs?.find(item => item.schema === $('runtime-config-select').value);
 }
@@ -81,15 +91,17 @@ function refreshRuntimeConfigActions() {
   $('runtime-config-select').disabled = locked;
   $('runtime-config-mode').disabled = locked;
   $('btn-runtime-config-use').disabled = locked || !entry || entry.loadable === false;
+  if (S.confirmedAssembly) $('btn-runtime-config-use').textContent = S.existingPreview?.context === currentAssemblySelection(entry?.schema) ? '确认装配并使用' : '预览此配置';
   $('btn-runtime-config-refresh').disabled = locked;
   const preview = S.runtimeImportPreview;
   $('btn-runtime-import-apply').disabled = locked || !preview || preview.context !== runtimeImportContext() ||
-    !!preview.report.conflict || !preview.report.token;
+    !!preview.report.conflict || !(preview.report.preview_id || preview.report.token);
   $('btn-runtime-import-existing').disabled = locked || !preview?.report.conflict ||
     !(S.runtimeCatalog?.configs || []).some(item => item.schema === preview.body.destination_schema && item.loadable !== false);
 }
 
 function showRuntimeConfigDetails() {
+  S.existingPreview = null;
   const entry = runtimeConfigEntry();
   $('runtime-config-details').textContent = !entry ? '' :
     `文件：${entry.file || entry.path || entry.schema}\nXML 任务名：${entry.runtime_name || entry.name || '未识别'}\n` +
@@ -167,7 +179,7 @@ async function reloadRuntimeEngineering(job) {
   const request = S.runtimeEngineeringRequest = (S.runtimeEngineeringRequest || 0) + 1;
   applyRuntimeEngineering({engineering_file:''});
   try {
-    const data = await get('params', `schema=${encodeURIComponent(job.schema)}&func=${encodeURIComponent(job.func)}&all=1`);
+    const data = await get('params', `schema=${encodeURIComponent(job.schema)}&func=${encodeURIComponent(job.func)}&all=1${S.confirmedAssembly ? '&edit=1' : ''}`);
     if (epoch !== S.projectEpoch || job !== S.job || request !== S.runtimeEngineeringRequest) return;
     if (data.error) throw Error(data.error);
     applyRuntimeEngineering(data.inputs || {engineering_file:''});
@@ -219,14 +231,32 @@ async function activateRuntimeConfig(schema = $('runtime-config-select').value, 
   const current = () => epoch === S.projectEpoch && scope === S.runtimeCatalog?.scope && request === S.runtimeSelectionRequest;
   const operation = async () => {
     S.runtimeActivationPending = true; refreshRuntimeConfigActions();
+    let confirming;
     try {
-      const result = await post('activate_runtime_config', {schema,revision:entry.revision,scope,
-        func:options.func || S.func,task_id:String(options.taskId || $('task-id').value || '1')});
+      const body = {schema,revision:entry.revision,scope,func:options.func || S.func,task_id:String(options.taskId || $('task-id').value || '1')};
+      let result;
+      if (S.confirmedAssembly && !options.restore) {
+        const context = currentAssemblySelection(schema);
+        if (S.existingPreview?.context !== context) {
+          const report = await post('preview_assembly',{...body,source_mode:'existing'});
+          if (!current() || currentAssemblySelection(schema)!==context) return;
+          if (!report.preview_id) throw Error(report.error || '未取得装配预览');
+          S.existingPreview = {context,id:report.preview_id};
+          $('runtime-config-details').textContent = assemblyFileList(report);
+          $('runtime-config-status').textContent = '请核对文件列表，再确认使用。'; return;
+        }
+        confirming = S.existingPreview;
+        result = await commitAssembly(confirming.id);
+        if (S.existingPreview === confirming && !assemblyCanRetry(result)) S.existingPreview=null;
+      } else result = await post('activate_runtime_config',body);
       if (!current()) return;
       if (result.error || !result.ok || !result.job) throw Error(result.error || '配置加载未确认');
       applyActivatedRuntimeConfig(result, options);
       await loadParams();
-    } catch(error) { if (current()) $('runtime-config-status').textContent = `配置加载失败：${error.message}；原文件未重新装配，可刷新后重试。`; }
+    } catch(error) {
+      if (current()) $('runtime-config-status').textContent = `配置加载未确认：${error.message}。` +
+        (confirming && S.existingPreview === confirming ? '可再次点击确认，查询本次提交结果。' : '请核对当前配置后再试。');
+    }
     finally { if (current()) {S.runtimeActivationPending = false; refreshRuntimeConfigActions();refreshWorkflow();} }
   };
   return S.inputTransition && options.restore ? operation() : withInputTransition(operation);
@@ -250,7 +280,7 @@ async function runtimeExecutionSelectionChanged({persist = true} = {}) {
   const owner = S.runtimeExecutionOwner = {};
   S.runtimeExecutionPending = true; refreshWorkflow();
   try {
-    const result = await post('activate_runtime_config',{schema:job.schema,revision,scope,func,task_id:String(taskId)});
+    const result = await post('activate_runtime_config',{schema:job.schema,revision,scope,func,task_id:String(taskId),...(S.paramsData?.edit ? {edit_id:S.paramsData.edit.edit_id} : {})});
     if (epoch !== S.projectEpoch || job !== S.job || request !== S.runtimeSelectionRequest || scope !== S.runtimeCatalog?.scope) return;
     if (result.error || !result.ok) throw Error(result.error || '执行选择保存失败');
     if (S.runtimeRevision === revision) rememberRuntimeRevision(result.revision);
@@ -265,7 +295,7 @@ async function runtimeExecutionSelectionChanged({persist = true} = {}) {
 }
 
 function runtimeImportContext() {
-  return JSON.stringify([S.projectEpoch,S.runtimeCatalog?.scope,$('runtime-import-source').value.trim(),$('runtime-import-name').value.trim()]);
+  return JSON.stringify([S.projectEpoch,S.profileRevision,S.machineRevision,S.runtimeCatalog?.scope,S.func,$('task-id').value,$('runtime-import-source').value.trim(),$('runtime-import-name').value.trim()]);
 }
 function invalidateRuntimeImport() {
   S.runtimeImportPreview = null; S.runtimeImportRequest = (S.runtimeImportRequest || 0) + 1;
@@ -279,14 +309,14 @@ async function previewRuntimeImport() {
   const body = {source:$('runtime-import-source').value.trim(),destination_schema:$('runtime-import-name').value.trim(),scope:S.runtimeCatalog?.scope};
   if (!body.source || !body.destination_schema) return toast('请填写本机 XML 路径和目标文件名',false);
   try {
-    const report = await post('preview_runtime_import',body);
+    const report = S.confirmedAssembly ? await post('preview_assembly',{...body,source_mode:'import',func:S.func,task_id:$('task-id').value || '1'}) : await post('preview_runtime_import',body);
     if (context !== runtimeImportContext() || request !== S.runtimeImportRequest) return;
-    if (report.error) throw Error(report.error);
+    if (report.error || (S.confirmedAssembly && !report.preview_id)) throw Error(report.error || '未取得装配预览编号');
     S.runtimeImportPreview = {context,body,report};
     const description = report.description || {};
     $('runtime-import-preview-text').textContent = `源文件：${report.source?.path || report.source || body.source}\n目标文件：${report.destination?.path || report.destination || body.destination_schema}\n` +
       `XML 任务名：${report.runtime_name || description.runtime_name || description.name || '未识别'}\n实际输出：${report.out_dir || description.out_dir || '未配置'}\n` +
-      '只复制 XML；改文件名不会修改根任务名、输出目录或资源路径。相对路径按当前 Bin 目录解释。\n' +
+      (report.files ? assemblyFileList(report) + '\n' : '只复制 XML；改文件名不会修改根任务名、输出目录或资源路径。相对路径按当前 Bin 目录解释。\n') +
       (report.same_file ? '源目标是同一文件：确认后直接加载，不复制。\n' : '') +
       (report.conflict ? '目标 XML 或同名装配记录已存在：请改目标名，或直接使用当前文件。\n' : '') +
       (report.warnings || description.warnings || []).join('\n');
@@ -296,22 +326,28 @@ async function previewRuntimeImport() {
 async function importRuntimeConfig() {
   if (!runtimeConfigGuard()) return;
   const preview = S.runtimeImportPreview;
-  if (!preview || preview.context !== runtimeImportContext() || preview.report.conflict || !preview.report.token) {
+  if (!preview || preview.context !== runtimeImportContext() || preview.report.conflict || !(preview.report.preview_id || preview.report.token)) {
     invalidateRuntimeImport(); return toast('请按当前源路径和目标名称重新预览',false);
   }
   return withInputTransition(async () => {
     S.runtimeActivationPending = true; refreshRuntimeConfigActions();
     try {
-      const result = await post('import_runtime_config',{...preview.body,token:preview.report.token,func:S.func,task_id:$('task-id').value || '1'});
+      const result = preview.report.preview_id ? await commitAssembly(preview.report.preview_id) : await post('import_runtime_config',{...preview.body,token:preview.report.token,func:S.func,task_id:$('task-id').value || '1'});
       if (preview !== S.runtimeImportPreview || preview.context !== runtimeImportContext()) return;
-      if (result.error || !result.ok || !result.job) throw Error(result.error || '导入未确认');
+      if (result.error || !result.ok || !result.job) {
+        if (preview.report.preview_id && !assemblyCanRetry(result)) invalidateRuntimeImport();
+        return toast(`导入未确认：${result.error || '未收到有效结果'}；源路径和目标名已保留`,false);
+      }
       applyActivatedRuntimeConfig(result); await loadParams();
       // Refresh the catalog without changing the just-loaded selection or parameters.
       S.runtimeActivationPending = false;
       await refreshRuntimeConfigs({restore:false,internal:true});
       if (result.selection_warning) $('runtime-config-status').textContent += `\n选择记忆提示：${result.selection_warning}`;
       if (result.cleanup_warning) $('runtime-config-status').textContent += `\n${result.cleanup_warning}`;
-    } catch(error) { if (preview === S.runtimeImportPreview) toast(`导入失败：${error.message}；源路径和目标名已保留`,false); }
+    } catch(error) {
+      if (preview === S.runtimeImportPreview) toast(`导入未确认：${error.message}。` +
+        (preview.report.preview_id ? '可再次点击确认导入，查询本次提交结果。' : '源路径和目标名已保留。'),false);
+    }
     finally { S.runtimeActivationPending = false; refreshRuntimeConfigActions(); }
   });
 }

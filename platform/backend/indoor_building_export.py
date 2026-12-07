@@ -5,13 +5,14 @@ executable contains this feature; rebuilding and checking the produced output
 remain necessary. Source bytes, encoding and line endings are preserved.
 """
 
-import hashlib
 from pathlib import Path
 import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-from file_safety import atomic_write, file_revision, FileConflict  # noqa: E402
+from file_safety import _history_path, FileConflict  # noqa: E402
+from confirmed_assembly import Plan, Stale
+from observed_files import MAX_FILE, observe
 
 
 SOURCE = Path('Propagation/Frame/src/PathLossofIndoorEngine.cpp')
@@ -148,8 +149,9 @@ def _inspect(env):
     try:
         path = _source_path(env)
         state['path'] = str(path)
-        raw = path.read_bytes()
-        state['revision'] = hashlib.sha256(raw).hexdigest()
+        with path.open('rb') as source:
+            raw = source.read(MAX_FILE + 1)
+        state['revision'] = observe(path, raw)
         text, encoding = _decode(raw)
         start, end, enabled = _guard_span(text)
         span = (len(text[:start].encode(encoding)), len(text[:end].encode(encoding)))
@@ -176,11 +178,17 @@ def enable(env, expected_revision):
     path = _source_path(env)
     if str(path) != state['path']:
         raise ValueError('室内源码路径已变化，请重新检查')
+    plan = Plan()
+    if plan.read(path) != raw:
+        raise FileConflict('室内源码已被其他程序修改，请重新检查')
     if state['enabled']:
-        if file_revision(path) != expected_revision:
-            raise FileConflict('室内源码已被其他程序修改，请重新检查')
         return dict(state, changed=False)
     start, end = span
-    revision = atomic_write(path, raw[:start] + b'true' + raw[end:],
-                            backup=True, expected_revision=expected_revision)
-    return dict(state, enabled=True, revision=revision, changed=True)
+    updated = raw[:start] + b'true' + raw[end:]
+    plan.write(_history_path(path), raw, '保留室内源码历史版本')
+    plan.write(path, updated, '启用室内建筑导出', backup=True)
+    try:
+        plan.apply()
+    except Stale as exc:
+        raise FileConflict(str(exc)) from exc
+    return dict(state, enabled=True, revision=observe(path, updated), changed=True)

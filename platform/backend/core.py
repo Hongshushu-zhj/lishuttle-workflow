@@ -9,6 +9,8 @@ lishuttle 本地平台核心逻辑：识别器 / 文件读写 / 渲染调用 / �
 - 所有路径拼接复用 scripts/render_schema.py 已验证的逻辑（经 env/jobs 驱动）。
 """
 
+from contextlib import ExitStack, nullcontext
+import codecs
 import csv
 from contextvars import ContextVar
 import io
@@ -25,10 +27,12 @@ import math
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 import time
+from pathlib import Path
 import secrets
 from run_guard import RuntimeGuard
 from managed_process import ManagedProcess
 from run_history import RunHistory
+from result_validation import RunSnapshot
 from engineering import identify_engineering, validate_engineering, normalized, engineering_kind
 from vs_launch import sync_launch
 
@@ -43,9 +47,10 @@ SPEC_FILE = os.path.join(HERE, "params_spec.json")
 sys.path.insert(0, SCRIPTS)
 from render_schema import read_env_file, build_table  # noqa: E402
 from file_safety import atomic_write, file_revision, FileTransaction, FileConflict
-from engineering_format import grid_layout, ALIASES, recognized_columns
+from engineering_format import grid_layout, ALIASES, recognized_columns, validation_rules, csv_writable, rewrite_records
 from task_schema import schema_candidates, render_existing, runtime_details, path_overrides, read_runtime, local_path_values, OUTDOOR_PATHS, project_sample_path, runtime_scene
 from project_config import ProjectStore, FIELDS, MACHINE_FIELDS, write_snapshot, validate_operation
+import cmake_model
 from project_detection import detect_project_config
 from indoor_maps import indoor_floor_files
 from project_workflow import describe_build, prepare_build, required_issues, sync_executable, BUILD_FIELDS
@@ -128,6 +133,11 @@ def add_project(path):
         json.dump({'projects': projects}, fh, ensure_ascii=False, indent=2)
     os.replace(PROJECTS_FILE + '.tmp', PROJECTS_FILE)
     return result
+
+
+def check_default_preview(body, default):
+    if 'default_preview' in body and body['default_preview'] != {key:default[key] for key in ('source','value')}:
+        raise ValueError('ThirdPart 默认值已变化，请重新加载参数并确认')
 
 
 def thirdpart_defaults(values=None):
@@ -416,7 +426,7 @@ def job_env_path(job_name, env=None):
     return os.path.join(directory, f'web-{job_name}.env')
 
 
-def build_job_env(job_name, func, task_id, task, city_name, city_kind, transaction=None):
+def build_job_env(job_name, func, task_id, task, city_name, city_kind, transaction=None, *, prepare=False):
     env = load_env()
     lines = [
         f'JOB_NAME="{job_name}"',
@@ -447,7 +457,6 @@ def build_job_env(job_name, func, task_id, task, city_name, city_kind, transacti
             f'ENGINEERING_FILE="{csv_file}"',
             f'POLYGON_FILE="{region}"',
         ]
-    job_file = job_env_path(job_name, env)
     if env.get('PROJECT_PROFILE_ID'):
         lines += [f'PROJECT_PROFILE_ID="{env["PROJECT_PROFILE_ID"]}"']
     if task.get('schema_source'):
@@ -460,6 +469,8 @@ def build_job_env(job_name, func, task_id, task, city_name, city_kind, transacti
     if task.get('scene'):
         lines.append(f'SCENE_SETTINGS_FILE="{task["scene"]}"')
     data = ("# 由平台生成，可手工编辑后用脚本复跑\n" + "\n".join(lines) + "\n").encode('utf-8')
+    if prepare: return data
+    job_file = job_env_path(job_name, env)
     (transaction.write if transaction else atomic_write)(job_file, data)
     return to_slash(job_file)
 
@@ -588,7 +599,11 @@ def ensure_runtime_resources(project_env, transaction=None):
     pending, kept = [], 0
     for relative, source in plan.items():
         destination = os.path.join(exe_dir, relative)
+        if hasattr(transaction, 'writes') and Path(destination) in transaction.writes:
+            kept += 1
+            continue
         if os.path.isfile(destination):
+            if hasattr(transaction, 'keep'): transaction.keep(destination, '保留已有基础文件')
             kept += 1
             continue
         if os.path.lexists(destination):
@@ -631,7 +646,6 @@ def assemble_files(task, project_env, groups=('antenna', 'model'), transaction=N
             continue
         src = task.get(key) if task else ""
         dst_dir = os.path.join(exe_dir, sub)
-        os.makedirs(dst_dir, exist_ok=True)
         base = "antenna.xml" if key == "antenna" else "LiShuttleModel.xml"
 
         # 收集要复制的目标：(源绝对路径, 目标相对名)
@@ -655,7 +669,6 @@ def assemble_files(task, project_env, groups=('antenna', 'model'), transaction=N
                     continue
                 seen_dst.add(rel_name)
                 dst = os.path.join(dst_dir, rel_name)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
                 note = ""
                 if os.path.isfile(dst):
                     note = "已备份原文件"
@@ -682,8 +695,11 @@ def assemble_files(task, project_env, groups=('antenna', 'model'), transaction=N
                 # 仓库基线本来就没有这个文件（项目自带 antennas 目录不含
                 # antenna.xml）→ 默认状态就是"没有"，删掉上一个任务留下的
                 transaction.copy(dst, dst + '.task-bak')
-                transaction.touch(dst)
-                os.remove(dst)
+                if hasattr(transaction, 'remove'):
+                    transaction.remove(dst)
+                else:
+                    transaction.touch(dst)
+                    os.remove(dst)
                 actions.append({"file": base, "from": "-", "to": to_slash(dst),
                                 "backup": "项目默认无此文件，已移除任务残留（.task-bak）"})
     return actions
@@ -705,14 +721,18 @@ def read_schema(schema_name):
     return path, document['values'], document['name']
 
 
-def read_schema_document(schema_name):
+def read_schema_document(schema_name, edit_project=None):
     path = schema_path(schema_name)
     if not os.path.isfile(path):
         return path, None
     with open(path, 'rb') as fh:
         raw = fh.read()
+        observed = os.fstat(fh.fileno()).st_mtime_ns
     document = parse_document(raw)
-    document['revision'] = hashlib.sha256(raw).hexdigest()
+    if edit_project is not None:
+        from edit_versions import opened
+        document['edit'] = opened(edit_project,path,raw,observed,'xml',{})
+    document['revision'] = document['edit']['edit_id'] if edit_project is not None else hashlib.sha256(raw).hexdigest()
     return to_slash(path), document
 
 
@@ -792,9 +812,9 @@ def ordered_functions():
     return out
 
 
-def radius_source(schema_name):
+def radius_source(schema_name, edit_project=None, loaded=None):
     """The running XML selects the CSV; its default radius stays a fallback."""
-    path, document = read_schema_document(schema_name)
+    path, document = loaded or read_schema_document(schema_name)
     values = document['values'] if document else {}
     result = dict(kind='engineering_csv', fallback=values.get('DefaultCalcRadius', ''),
                   path='', column='', values=[], editable=False,
@@ -805,8 +825,10 @@ def radius_source(schema_name):
     if not os.path.isabs(selected):
         selected = os.path.join(os.path.dirname(os.path.dirname(path)), selected)
     result['path'] = to_slash(os.path.normpath(selected))
+    edit_args = {'edit_project': edit_project} if edit_project is not None else {}
     grid = read_csv_grid(selected, bin_dir=os.path.dirname(os.path.dirname(path)),
-                         indoor=values.get('MapFormat', '').lower() == 'indoor')
+                         indoor=values.get('MapFormat', '').lower() == 'indoor', **edit_args)
+    if grid.get('edit'): result['edit'] = grid['edit']
     if 'error' in grid:
         return dict(result, reason=grid['error'])
     result.update(revision=grid['revision'], format_revision=grid['format_revision'],
@@ -895,12 +917,13 @@ def _csv_decoded(raw):
     raise ValueError('文件不是 UTF-8 或 GB18030 文本')
 
 
-def csv_editor_context(path, schema_name=''):
+def csv_editor_context(path, schema_name='', document=None):
     env = load_env()
     bin_dir = os.path.join(env.get('PROJECT_DIR', ''), env.get('BUILD_SUBDIR', ''), 'Bin')
     indoor = engineering_kind(path) == 'indoor'
     if schema_name:
-        schema_file, document = read_schema_document(schema_name)
+        if document is None: schema_file, document = read_schema_document(schema_name)
+        else: schema_file = schema_path(schema_name)
         if document is None:
             raise ValueError('运行 XML 不存在，请重新装配后加载工参')
         bin_dir = os.path.dirname(os.path.dirname(schema_file))
@@ -908,27 +931,47 @@ def csv_editor_context(path, schema_name=''):
     return dict(bin_dir=bin_dir, indoor=indoor)
 
 
-def read_csv_grid(path, bin_dir=None, indoor=False):
+def read_csv_grid(path, bin_dir=None, indoor=False, edit_project=None, *, include_original=False):
     if not os.path.isfile(path):
         return {"error": f"找不到文件：{path}"}
     try:
         with open(path, 'rb') as fh:
             raw = fh.read()
+            observed = os.fstat(fh.fileno()).st_mtime_ns
         text, enc = _csv_decoded(raw)
-        rows = list(csv.reader(io.StringIO(text), strict=True))
+        rows = list(csv.reader(io.StringIO(text, newline=''), strict=True))
     except (OSError, ValueError, csv.Error) as exc:
         return {'error': f'工参 CSV 无法安全解析，未执行编辑：{exc}'}
-    layout = grid_layout(rows, bin_dir=bin_dir, indoor=indoor)
+    format_path = Path(bin_dir)/'cellformat.xml' if edit_project is not None and bin_dir and not indoor else None
+    original_format = None
+    if format_path:
+        from confirmed_assembly import content
+        original_format = content(format_path, 1024 * 1024)
+    opts = {'byte_version':True} if edit_project is not None else {}
+    layout = grid_layout(rows, bin_dir=bin_dir, indoor=indoor, **opts)
+    if not csv_writable(path):
+        layout.update(editable=False, error='工参文件在磁盘上为只读')
+    rules = validation_rules(layout['columns'], indoor)
     headers = rows[:layout['header_lines']]
+    edit = None
+    if edit_project is not None and layout['editable']:
+        from edit_versions import opened
+        if format_path and content(format_path) != original_format: raise ValueError('工参格式已变化，请重新加载')
+        if Path(path).suffix.lower() != '.csv': raise ValueError('只能编辑工参 CSV 文件')
+        edit = opened(edit_project,path,raw,observed,'csv',dict(headers=headers,encoding=enc,
+            newline='\r\n' if '\r\n' in text else '\n',format_path=format_path,
+            format_bytes=original_format,format_version=layout['revision'],columns=layout['columns'],rules=rules))
     return {
+        **({'original':raw} if include_original else {}),
+        **({'edit':edit} if edit else {}),
         "path": to_slash(path), "encoding": enc,
         "newline": '\r\n' if '\r\n' in text else '\n',
-        "revision": hashlib.sha256(raw).hexdigest(),
+        "revision": (edit or {}).get('edit_id', 'readonly') if edit_project is not None else hashlib.sha256(raw).hexdigest(),
         "format_revision": layout['revision'], "format_source": layout['source'],
         "header_lines": layout['header_lines'], "header_rows": headers,
         "header_zh": headers[0] if headers else [],
         "header_en": headers[1] if len(headers) > 1 else [],
-        "rows": rows[layout['header_lines']:], "columns": layout['columns'],
+        "rules": rules, "rows": rows[layout['header_lines']:], "columns": layout['columns'],
         "editable": layout['editable'], "read_only_reason": layout['error'],
     }
 
@@ -937,7 +980,7 @@ def save_csv_grid(path, header_zh, header_en, rows, expected_revision=None,
                   expected_format_revision=None, header_rows=None, header_lines=None,
                   bin_dir=None, indoor=False, return_revision=False):
     """整表写回（前端可编辑单元格）。先备份 .bak。"""
-    grid = read_csv_grid(path, bin_dir=bin_dir, indoor=indoor)
+    grid = read_csv_grid(path, bin_dir=bin_dir, indoor=indoor, include_original=True)
     if 'error' in grid:
         return False, grid['error']
     if expected_revision is not None and grid['revision'] != expected_revision:
@@ -956,14 +999,11 @@ def save_csv_grid(path, header_zh, header_en, rows, expected_revision=None,
         return False, '表头字段不一致'
     if header_en is not None and header_en != (header_rows[1] if len(header_rows) > 1 else []):
         return False, '表头字段不一致'
-    buf = io.StringIO()
-    enc = grid['encoding']
-    writer = csv.writer(buf, lineterminator=grid['newline'])
-    writer.writerows(header_rows)
-    writer.writerows(rows)
+    if header_rows != grid['header_rows']:
+        return False, '工参表头为只读'
+    data = rewrite_records(grid['original'], grid['encoding'], header_rows, grid['rules'], rows=rows)
     _check_csv_format(grid, bin_dir, indoor)
-    revision = atomic_write(path, buf.getvalue().encode(enc), backup=True,
-                            expected_revision=grid['revision'])
+    revision = atomic_write(path, data, backup=True, expected_revision=grid['revision'])
     result = (True, to_slash(path))
     return (*result, revision) if return_revision else result
 
@@ -978,7 +1018,7 @@ def set_csv_column(path, column_key, value, expected_revision=None,
                    expected_format_revision=None, bin_dir=None, indoor=False,
                    column_index=None, return_revision=False, before_write=None):
     """整列批量设置：column_key 按中英文列名匹配（大小写不敏感）。先备份。"""
-    grid = read_csv_grid(path, bin_dir=bin_dir, indoor=indoor)
+    grid = read_csv_grid(path, bin_dir=bin_dir, indoor=indoor, include_original=True)
     if 'error' in grid:
         return False, grid['error']
     if expected_revision is not None and grid['revision'] != expected_revision:
@@ -987,8 +1027,6 @@ def set_csv_column(path, column_key, value, expected_revision=None,
         raise FileConflict('工参格式已变化，请重新加载后再保存')
     if not grid['editable']:
         return False, grid['read_only_reason']
-    enc, newline = grid['encoding'], grid['newline']
-    rows = [row[:] for row in grid['header_rows'] + grid['rows']]
     col = grid['columns'].get(column_key, -1)
     key = normalized(column_key)
     if col < 0:
@@ -1002,21 +1040,12 @@ def set_csv_column(path, column_key, value, expected_revision=None,
         return False, f"找不到列：{column_key}"
     if column_index is not None and column_index != col:
         return False, '列位与工参格式不一致'
-    changed = 0
-    for r in range(grid['header_lines'], len(rows)):
-        if not any(rows[r]):
-            continue
-        while len(rows[r]) <= col:
-            rows[r].append("")
-        if rows[r][col] != value:
-            rows[r][col] = value
-            changed += 1
-    buf = io.StringIO()
-    csv.writer(buf, lineterminator=newline).writerows(rows)
+    changed = sum(1 for row in grid['rows'] if any(row) and (col >= len(row) or row[col] != value))
+    data = rewrite_records(grid['original'], grid['encoding'], grid['header_rows'], grid['rules'], column=(col, value))
     _check_csv_format(grid, bin_dir, indoor)
     if before_write is not None:
         before_write()
-    revision = atomic_write(path, buf.getvalue().encode(enc), backup=True,
+    revision = atomic_write(path, data, backup=True,
                             expected_revision=grid['revision'])
     result = (True, f"列[{column_key}] -> {value}，影响{changed}行（已备份）")
     return (*result, revision) if return_revision else result
@@ -1049,12 +1078,19 @@ class Runner:
     def __init__(self, guard=None, history=None):
         self.sessions = {}
         self.lock = threading.RLock()
+        self._output_changed = threading.Condition(self.lock)
         # Numeric for existing clients, unique across service restarts (< JS 2**53).
         self.counter = secrets.randbits(51)
         self.guard = guard if guard is not None else RUNTIME
         self.history = history
 
     def start(self, cmd, cwd, label, env=None, context=None, baseline=None, finalize=None):
+        with ExitStack() as pending:
+            if isinstance(baseline, RunSnapshot):
+                pending.callback(baseline.close)
+            return self._start(cmd, cwd, label, env, context, baseline, finalize, pending)
+
+    def _start(self, cmd, cwd, label, env, context, baseline, finalize, pending):
         context = deepcopy(context or {})
         if context.get('operation') == 'build':
             source_project = context.get('project') or (context.get('project_config') or {}).get('PROJECT_DIR')
@@ -1095,7 +1131,7 @@ class Runner:
                     self.sessions[sid] = {"proc": proc, "tree": tree, "lines": [], "status": "running",
                                           "label": label, "exit": None, "context": context,
                                           "cancelled": False, "internal_error": '', "result": None,
-                                          'cleanup_note': cleanup_note,
+                                          'cleanup_note': cleanup_note, 'partial': '',
                                           "token": token, 'done_event': threading.Event()}
                     self.guard.bind(token, sid, context)
             except BaseException:
@@ -1107,12 +1143,25 @@ class Runner:
             def pump():
                 s = self.sessions[sid]
                 try:
-                    for line in proc.stdout:
-                        line = line.rstrip('\r\n')
-                        with self.lock:
-                            s['lines'].append(line)
-                        if self.history:
-                            self.history.append(sid, line)
+                    decoder = io.IncrementalNewlineDecoder(
+                        codecs.getincrementaldecoder('gbk')(errors='replace'), translate=True)
+                    partial = ''
+                    while True:
+                        chunk = proc.stdout.buffer.read1(4096)
+                        previous = partial
+                        *lines, partial = (partial + decoder.decode(chunk, final=not chunk)).split('\n')
+                        if not chunk and partial:
+                            lines.append(partial)
+                            partial = ''
+                        if lines or partial != previous:
+                            with self._output_changed:
+                                s['lines'].extend(lines)
+                                s['partial'] = partial
+                                self._output_changed.notify_all()
+                            if lines and self.history:
+                                self.history.append_lines(sid, lines)
+                        if not chunk:
+                            break
                 except Exception as exc:
                     with self.lock:
                         s['internal_error'] = f'日志读取失败：{exc}'
@@ -1137,9 +1186,10 @@ class Runner:
                             s['internal_error'] = f'等待进程树退出失败：{exc}'
                         time.sleep(.1)
                 self.guard.set_phase(token, 'finalizing')
-                with self.lock:
-                    s.update(status='finalizing', exit=code)
+                with self._output_changed:
+                    s.update(status='finalizing', exit=code, partial='')
                     lines, cancelled = list(s['lines']), s['cancelled']
+                    self._output_changed.notify_all()
                 try:
                     if finalize:
                         result = finalize(context, baseline, lines, code, cancelled=cancelled)
@@ -1170,7 +1220,8 @@ class Runner:
                 if self.history:
                     try:
                         record = self.history.finish(sid, 'done', code, result,
-                            cancelled=cancelled, internal_error=s['internal_error'])
+                            cancelled=cancelled, internal_error=s['internal_error'],
+                            validated=baseline.validated if isinstance(baseline, RunSnapshot) else None)
                         s['archive'] = record.get('archive', {})
                     except Exception as exc:
                         s['internal_error'] += f'；运行记录或归档保存失败：{exc}'
@@ -1180,11 +1231,18 @@ class Runner:
                             result['verdict'] = 'unconfirmed'
                         result.setdefault('issues', []).append({'severity': 'error',
                             'code': 'HISTORY_SAVE_FAILED', 'message': str(exc), 'path': str(self.history.root)})
-                with self.lock:
+                if isinstance(baseline, RunSnapshot):
+                    try:
+                        baseline.close()
+                    except OSError as exc:
+                        s['internal_error'] += f'；删除运行临时副本失败：{exc}'
+                with self._output_changed:
                     s.update(result=result, status='done')
                     self.guard.release(token)
                     s['done_event'].set()
+                    self._output_changed.notify_all()
 
+            pending.pop_all()  # The monitor now owns the temporary copies.
             try:
                 threading.Thread(target=pump, daemon=True).start()
             except BaseException as exc:
@@ -1217,6 +1275,7 @@ class Runner:
                 return deepcopy({"lines": s["lines"][start:end], "total": len(s["lines"]),
                                  'next_since': min(end, len(s['lines'])), 'has_more': end < len(s['lines']),
                                  "status": s["status"], "exit": s["exit"], "label": s["label"],
+                                 'partial': s.get('partial', ''),
                                  'context': s.get('context', {}), 'result': s.get('result'),
                                  'archive': s.get('archive', {}),
                                  'cancelled': s.get('cancelled', False), 'cleanup_error': diagnostic,
@@ -1224,6 +1283,22 @@ class Runner:
         if self.history:
             return self.history.output(sid, since=since, limit=limit)
         return {"error": "会话不存在", 'code':'SESSION_NOT_FOUND'}
+
+    def wait_for_output(self, sid, since, status, partial, timeout):
+        with self._output_changed:
+            s = self.sessions.get(sid)
+            if s is None:
+                self._output_changed.wait(timeout)
+            else:
+                self._output_changed.wait_for(lambda: len(s['lines']) > since or s['status'] != status
+                                              or s.get('partial', '') != partial, timeout)
+
+    def wait_result(self, sid):
+        with self.lock:
+            session = self.sessions[sid]
+        session['done_event'].wait()
+        with self.lock:
+            return {key: deepcopy(session.get(key)) for key in ('exit', 'result', 'cancelled', 'internal_error')}
 
     def stop(self, sid):
         with self.lock:
@@ -1241,6 +1316,7 @@ class Runner:
                 self.guard.set_phase(s['token'], 'running')
                 raise
             recover = s.pop('recover_pump', None)
+            self._output_changed.notify_all()
         if recover:
             recover()
         return True
@@ -1295,7 +1371,7 @@ class PreflightRejected(ValueError):
         super().__init__('运行前检查未通过：' + ('；'.join(errors[:3]) or '输入无法确认'))
 
 
-def check_run(schema_name, func, task_id):
+def check_run(schema_name, func, task_id, *, editor=False):
     from preflight import check_run as inspect_run
     try:
         path = schema_path(schema_name)
@@ -1303,17 +1379,21 @@ def check_run(schema_name, func, task_id):
         return {'ok': False, 'issues': [{'severity': 'error', 'code': 'SCHEMA_NAME_INVALID',
                 'message': str(exc), 'field': 'schema', 'path': schema_name}],
                 'context': {}}
-    report = inspect_run(load_env(), path, func, str(task_id))
+    report = inspect_run(load_env(), path, func, str(task_id), editor=editor)
+    if editor:
+        return dict(ok=report['ok'], issues=report['issues'], context={'mode':report['context']['mode']})
     report['context']['schema_name'] = schema_name
     return report
 
 
-def start_lishuttle(schema_name, func, task_id):
+def start_lishuttle(schema_name, func, task_id, launch_guard=None):
     """直接起 lishuttle.exe（工作目录=exe 目录），不经 bat。"""
     with RUNTIME.operation('运行 ' + func) as token:
         env = load_env()
         RUNTIME.acquire_resources(token, runtime_resources(env))
         try:
+            if not env.get('EXE_NAME'):
+                env['EXE_NAME'] = cmake_model.inspect_build(env)['executable']
             validate_operation(env, 'run')
         except ValueError as exc:
             return None, str(exc)
@@ -1325,20 +1405,26 @@ def start_lishuttle(schema_name, func, task_id):
         context['project_config'] = dict(env)
         context['preflight_issues'] = report['issues']
         RUNTIME.acquire_resources(token, context)
-        baseline = snapshot(context)
         exe, cwd = context['exe'], context['bin_dir']
         cmd = [exe, '-f', func, '-t', str(task_id), '-c', schema_name]
-        sid = RUNNER.start(cmd, cwd, f'-f {func} -t {task_id} -c {schema_name}',
-                           context=context, baseline=baseline, finalize=validate)
+        with launch_guard(context) if launch_guard else nullcontext():
+            sid = RUNNER.start(cmd, cwd, f'-f {func} -t {task_id} -c {schema_name}',
+                               context=context, baseline=snapshot(context), finalize=validate)
         return sid, to_slash(exe)
 
 
-def start_toolkit(step):
+def start_toolkit(step, operation_id=None):
     """doctor/build/stage：批处理封装。"""
     with RUNTIME.operation(step) as token:
         env = load_env()
         RUNTIME.acquire_resources(token, runtime_resources(env, source=step == 'build'))
         try:
+            if step == 'stage':
+                status = cmake_model.inspect_build(env)
+                if status['model_available']:
+                    if not status['built']:
+                        raise ValueError(status['reason'])
+                    env['EXE_NAME'] = status['executable']
             validate_operation(env, step)
         except ValueError as exc:
             return None, str(exc)
@@ -1346,9 +1432,21 @@ def start_toolkit(step):
                                      "stage": "stage_local.bat"}[step])
         child_env = dict(os.environ, LISHUTTLE_CONFIG_SNAPSHOT=write_snapshot(env))
         binary = os.path.realpath(os.path.join(env['PROJECT_DIR'], env.get('BUILD_SUBDIR', ''), 'Bin'))
-        sid = RUNNER.start(["cmd", "/d", "/c", bat], ROOT, step, env=child_env,
+        build_options = {}
+        if step == 'build':
+            before = cmake_model.begin_build(env)
+
+            def finish(context, baseline, lines, code, cancelled=False):
+                cmake_model.finish_build(env, before, code, cancelled)
+                return dict(verdict='cancelled' if cancelled else 'failed' if code else 'success',
+                            process=dict(exit=code, status='done'), artifacts=dict(status='not_applicable'),
+                            business=dict(status='not_applicable'))
+
+            build_options['finalize'] = finish
+        sid = RUNNER.start(["cmd", "/d", "/c", bat], ROOT, step, env=child_env, **build_options,
                            context={'project': env['PROJECT_DIR'], 'bin_dir': binary,
-                                    'operation': step, 'project_config': dict(env)})
+                                    'operation': step, 'project_config': dict(env),
+                                    **({'operation_id': operation_id} if operation_id else {})})
         return sid, to_slash(bat)
 
 
@@ -1356,7 +1454,32 @@ def start_toolkit(step):
 # 结果查看
 # ----------------------------------------------------------------------
 
-def session_results(sid):
+def session_directory(sid, project, kind):
+    if not RUNNER.history or kind not in ('results', 'archive'):
+        raise ValueError('无可用的会话目录')
+    record = RUNNER.history.project_record(sid, project)
+    context = record['context']
+    if kind == 'archive':
+        path = RUNNER.history.root / str(record['sid'])
+    else:
+        output = Path(context.get('out_dir') or '')
+        if not output.is_absolute():
+            raise ValueError('会话没有已记录的结果目录')
+        path = Path(context.get('pred_dir') or output) if context.get('func') in ('pred','predindoor','commsensing') else output
+        if not path.is_absolute() or not path.resolve().is_relative_to(output.resolve()):
+            raise ValueError('结果目录超出会话记录的输出范围')
+    return local_result_directory(path)
+
+
+def local_result_directory(path):
+    path = Path(path)
+    if (not path.is_absolute() or path.drive.startswith('\\\\') or path.resolve() != path or
+            any(p.is_symlink() or getattr(p, 'is_junction', lambda: False)() for p in (path, *path.parents)) or not path.is_dir()):
+        raise ValueError('没有可用的本地结果目录')
+    return path
+
+
+def session_results(sid, project=None):
     runner = RUNNER
     # Only copy in-memory fields under the runner lock. Hashing historical
     # products must never block stdout collection or cancellation of a new run.
@@ -1372,12 +1495,14 @@ def session_results(sid):
     if not source:
         return {'error': '会话不存在；目录浏览无法确认当时运行', 'code':'SESSION_NOT_FOUND'}
     context = deepcopy(source.get('context', {}))
+    if project is not None and (not project or not context.get('project') or Path(project).resolve() != Path(context['project']).resolve()):
+        return {'error':'当前项目没有该运行会话', 'code':'SESSION_NOT_FOUND'}
     report = deepcopy(source.get('result'))
     if report is None:
         report = {'verdict': 'pending', 'process': {'status': source['status'], 'exit': source['exit']},
                   'artifacts': {'status': 'pending'}, 'business': {'status': 'pending'},
                   'files': [], 'log_tail': log_tail, 'errors': [], 'issues': []}
-    directory = context.get('out_dir', '')
+    directory = report.get('dir') or context.get('out_dir', '')
     report.update(sid=sid, associated=True, context=context, dir=directory,
                   status=source['status'], exit=source['exit'], label=source['label'],
                   internal_error=source.get('internal_error', ''), exists=bool(directory and os.path.isdir(directory)))
@@ -1413,25 +1538,41 @@ def recent_runs(project='', limit=20, offset=0):
     for run in runs:
         run['historical'] = True
         run['context'] = {key: value for key, value in run.get('context', {}).items() if key in
-                          ('project', 'bin_dir', 'schema_name', 'task_name', 'func', 'task_id', 'out_dir', 'operation')}
+                          ('project', 'bin_dir', 'schema_name', 'task_name', 'func', 'task_id', 'out_dir', 'operation', 'rerun_of')}
         run['result'] = {'verdict': (run.get('result') or {}).get('verdict', 'pending')}
         run['archive'] = {key: value for key, value in run.get('archive', {}).items() if key in ('status', 'dir')}
     return {'runs': runs, 'total': total, 'limit': limit, 'offset': offset}
 
 
+def job_result_directory(job_name='', schema_name=''):
+    from project_config import validate_runtime_schema_name
+    env = load_env()
+    if not schema_name:
+        if not job_name or job_name != job_name.rstrip(' .'):
+            raise ValueError('请填写有效的任务名')
+        validate_runtime_schema_name(job_name + '.xml')
+        path = schema_path(job_name + '.xml')
+        manifest_path = path + '.manifest.json'
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, encoding='utf-8') as fh:
+                if json.load(fh).get('schema_mode') == 'existing':
+                    schema_name = job_name + '.xml'
+        if not schema_name:
+            root = env.get('OUT_ROOT')
+            if not root or not Path(root).is_absolute():
+                raise ValueError('项目没有已配置的结果目录')
+            return Path(root) / job_name
+    path = schema_path(schema_name)
+    details = runtime_details(path, str(Path(path).parent.parent))
+    if details['name'] != details['name'].rstrip(' .'):
+        raise ValueError('运行配置的任务名无效')
+    validate_runtime_schema_name(details['name'] + '.xml')
+    return Path(os.path.abspath(details['out_dir']))
+
+
 def results(job_name='', schema_name=''):
     env = load_env()
-    out_dir = os.path.join(env.get("OUT_ROOT", '').replace("/", os.sep), job_name)
-    manifest_path = schema_path(job_name + '.xml') + '.manifest.json' if job_name and not schema_name else ''
-    if schema_name:
-        path = schema_path(schema_name)
-        out_dir = runtime_details(path, os.path.dirname(os.path.dirname(path)))['out_dir']
-    elif os.path.isfile(manifest_path):
-        with open(manifest_path, encoding='utf-8') as fh:
-            manifest = json.load(fh)
-        if manifest.get('schema_mode') == 'existing':
-            out_dir = runtime_details(schema_path(job_name + '.xml'),
-                                      os.path.dirname(os.path.dirname(manifest_path)))['out_dir']
+    out_dir = str(job_result_directory(job_name, schema_name))
     exe_dir = os.path.join(env["PROJECT_DIR"].replace("/", os.sep),
                            *env["BUILD_SUBDIR"].split("/"), "Bin")
     info = {"dir": to_slash(out_dir), "exists": os.path.isdir(out_dir),

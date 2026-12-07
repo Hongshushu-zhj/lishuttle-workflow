@@ -5,23 +5,20 @@ assembly manifest: XML remains the only source of their runtime parameters.
 """
 from collections import Counter
 from datetime import datetime, timezone
-import hashlib
-import hmac
-import json
 import os
 from pathlib import Path
-import secrets
 import stat
 import sys
 import tempfile
 import threading
 import xml.etree.ElementTree as ET
 
+from confirmed_assembly import Plan, consume, issue
 from file_safety import FileTransaction
+from observed_files import MAX_FILE, observe
 from project_config import validate_runtime_schema_name
 from task_schema import LOCAL_PATHS, runtime_scene
 
-_IMPORT_KEY = secrets.token_bytes(32)
 _IMPORT_LOCK = threading.RLock()
 
 
@@ -62,7 +59,7 @@ def runtime_directory(env):
 
 def runtime_scope(env):
     """Use the actual Bin path so equivalent paths share one execution selection."""
-    return hashlib.sha256(_canonical(_bin_directory(env)).encode('utf-8')).hexdigest()[:20]
+    return Path(_canonical(_bin_directory(env))).as_posix()
 
 
 def resolve_runtime_config(env, schema):
@@ -80,7 +77,9 @@ def resolve_runtime_config(env, schema):
 def _read_runtime(path):
     try:
         with open(path, 'rb') as stream:
-            raw = stream.read()
+            raw = stream.read(MAX_FILE + 1)
+            if len(raw) > MAX_FILE:
+                raise ValueError('文件超过 16 MiB，请缩小后重新加载')
             metadata = os.fstat(stream.fileno())
         root = ET.fromstring(raw.decode('utf-8-sig'))
     except (OSError, UnicodeError, ET.ParseError, ValueError) as exc:
@@ -119,7 +118,7 @@ def _description(env, path, schema, raw, root, metadata):
     if duplicates:
         warnings.append('保留原 XML 重复字段，运行前请检查：' + '、'.join(duplicates))
     return {'schema': schema, 'runtime_name': name, 'name': name,
-            'scene': runtime_scene(values), 'revision': hashlib.sha256(raw).hexdigest(),
+            'scene': runtime_scene(values), 'revision': observe(path, raw),
             'file': str(path).replace('\\', '/'), 'path': str(path).replace('\\', '/'), 'out_dir': out_dir,
             'engineering_file': resolved.get('EngineeringFilePath', ''),
             'values': values, 'params': dict(values), 'paths': paths, 'resolved_paths': resolved,
@@ -152,9 +151,7 @@ def list_runtime_configs(env):
                     continue
                 revision, modified, modified_time = '', '', None
                 try:
-                    with open(path, 'rb') as source:
-                        revision = hashlib.sha256(source.read()).hexdigest()
-                        modified_time = os.fstat(source.fileno()).st_mtime
+                    modified_time = path.stat().st_mtime
                     modified = datetime.fromtimestamp(modified_time, timezone.utc).isoformat()
                 except OSError:
                     pass  # Keep an unreadable/disappearing entry disabled with its cause.
@@ -177,16 +174,9 @@ def _source_path(source):
     return path.resolve()
 
 
-def _state(path):
-    """Fingerprint an existence assertion, including broken links and directories."""
-    path = Path(path)
-    if not os.path.lexists(path):
-        return 'missing'
-    if _is_link(path):
-        return 'link:' + _canonical(path)
-    if not path.is_file():
-        return 'directory'
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _import_key(env):
+    return ('runtime-import', _canonical(env['PROJECT_DIR']), env.get('PROJECT_PROFILE_ID', ''),
+            env.get('PROJECT_PROFILE_REVISION', ''), runtime_scope(env))
 
 
 def _preview(env, source, destination_schema):
@@ -196,26 +186,25 @@ def _preview(env, source, destination_schema):
     description = _description(env, source_path, destination_schema, raw, root, metadata)
     manifest = Path(str(destination) + '.manifest.json')
     same_file = destination.is_file() and os.path.samefile(source_path, destination)
-    destination_state, manifest_state = _state(destination), _state(manifest)
-    conflict = not same_file and (destination_state != 'missing' or manifest_state != 'missing')
-    binding = {'project': _canonical(env['PROJECT_DIR']),
-        'profile': env.get('PROJECT_PROFILE_ID', ''), 'revision': env.get('PROJECT_PROFILE_REVISION', ''),
-        'scope': runtime_scope(env), 'source': _canonical(source_path),
-        'source_revision': description['revision'], 'destination': _canonical(destination),
-        'destination_state': destination_state, 'manifest_state': manifest_state}
-    serialized = json.dumps(binding, sort_keys=True, ensure_ascii=False).encode('utf-8')
-    token = hmac.new(_IMPORT_KEY, serialized, hashlib.sha256).hexdigest()
+    destination_exists, manifest_exists = os.path.lexists(destination), os.path.lexists(manifest)
+    conflict = not same_file and (destination_exists or manifest_exists)
+    binding = (source_path, destination, same_file, destination_exists, manifest_exists)
     preview = dict(description, source=source_path.as_posix(), destination=destination.as_posix(),
         destination_schema=destination_schema, source_revision=description['revision'],
         scope=runtime_scope(env), same_file=same_file, activation_only=same_file,
-        conflict=conflict, can_import=not conflict, token=token,
+        conflict=conflict, can_import=not conflict,
         conflict_reason='目标 XML 或同名装配 manifest 已存在，请改名或直接使用当前配置' if conflict else '')
     preview['description'] = dict(description)
-    return preview, raw, destination, manifest
+    return preview, raw, destination, manifest, binding
 
 
 def preview_runtime_import(env, source, destination_schema):
-    return _preview(env, source, destination_schema)[0]
+    with _IMPORT_LOCK:
+        preview, raw, _, _, binding = _preview(env, source, destination_schema)
+        plan = Plan()
+        if plan.read(binding[0]) != raw:
+            raise ValueError('导入源 XML 已变化，请重新预览')
+        return dict(preview, token=issue(_import_key(env), plan, binding))
 
 
 def import_runtime_config(env, source, destination_schema, token):
@@ -223,8 +212,9 @@ def import_runtime_config(env, source, destination_schema, token):
     if not isinstance(token, str) or not token:
         raise ValueError('请先预览导入，再确认当前预览')
     with _IMPORT_LOCK:
-        preview, raw, destination, manifest = _preview(env, source, destination_schema)
-        if not hmac.compare_digest(token, preview['token']):
+        plan, expected = consume(token, _import_key(env))
+        preview, raw, destination, manifest, binding = _preview(env, source, destination_schema)
+        if binding != expected or raw != plan.original[expected[0]]:
             raise ValueError('导入预览已变化或失效，请重新预览')
         if preview['conflict']:
             raise ValueError(preview['conflict_reason'])
@@ -242,8 +232,8 @@ def import_runtime_config(env, source, destination_schema, token):
                 output.flush()
                 os.fsync(output.fileno())
             # Preparation can take time. Recheck all preview assertions before publication.
-            current, _, checked_destination, _ = _preview(env, source, destination_schema)
-            if not hmac.compare_digest(token, current['token']) or checked_destination != destination:
+            _, current_raw, _, _, current_binding = _preview(env, source, destination_schema)
+            if current_binding != expected or current_raw != raw:
                 raise ValueError('导入预览已变化，请重新预览')
             with FileTransaction() as transaction:
                 transaction.touch(destination)
@@ -260,7 +250,7 @@ def import_runtime_config(env, source, destination_schema, token):
                 if os.path.lexists(manifest):
                     # Preserve an external replacement/edit even when reporting a conflict.
                     if (not os.path.samefile(temporary, destination)
-                            or _state(destination) != preview['revision']):
+                            or destination.read_bytes() != raw):
                         transaction.discard_snapshot(destination)
                     raise ValueError('同名 manifest 已出现，导入发生冲突')
                 transaction.commit()

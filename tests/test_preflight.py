@@ -1,13 +1,19 @@
 """Read-only, source-aligned run checks on isolated synthetic inputs."""
+from contextlib import ExitStack
 import csv
+from http.server import ThreadingHTTPServer
 import importlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
+from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 BACKEND = Path(__file__).resolve().parents[1] / 'platform/backend'
@@ -79,6 +85,127 @@ class PreflightTests(unittest.TestCase):
     def codes(self, report):
         return {issue['code'] for issue in report['issues']}
 
+    def test_saved_check_does_not_authorize_launch_after_input_removed(self):
+        import core
+        import preflight
+        from server import Api
+        original = preflight.check_run
+        self.check = lambda *args: original(*args, editor=True)
+        self.assertTrue(self.run_check()['ok'])
+        moved = self.bin / 'cells.csv'
+        body = dict(schema=self.schema.name, func='pred', task_id='007', editor=True)
+        with patch.object(core, 'load_env', return_value=self.env):
+            self.assertTrue(Api.preflight(body)['ok'])
+            moved.rename(moved.with_suffix('.moved'))
+            with patch('run_guard.ResourceLease') as lease, patch.object(core.RUNNER, 'start') as start:
+                def inspect(*args, **kwargs):
+                    self.assertTrue(core.RUNTIME.snapshot()['busy'])
+                    lease.return_value.acquire.assert_called_once()
+                    return original(*args, editor=True)
+                with patch.object(preflight, 'check_run', side_effect=inspect):
+                    rejected = Api.run(body)
+                start.assert_not_called()
+        self.assertEqual(rejected['code'], 'PREFLIGHT_FAILED')
+        diagnostic = next(i for i in rejected['issues'] if i['code']=='ENGINEERING_MISSING')
+        self.assertEqual((diagnostic['field'], Path(diagnostic['path'])), ('EngineeringFilePath', moved))
+
+    @unittest.skipUnless(shutil.which('gcc'), '需要 GCC 编译临时测试程序')
+    def test_http_run_verifies_and_archives_synthetic_process_outputs(self):
+        import core
+        from run_guard import RuntimeGuard
+        from run_history import RunHistory
+        from server import Handler
+
+        initial = self.run_check()
+        self.assertTrue(initial['ok'], initial['issues'])
+        checked_xml = b'\xef\xbb\xbf' + self.schema.read_bytes()
+        self.schema.write_bytes(checked_xml)
+        pred = Path(initial['context']['pred_dir'])
+        pred.mkdir(parents=True)
+        (pred / 'RSRP.dem').write_bytes(b'\x00' * 8)
+        (self.bin / 'uplan.log').write_text('previous', encoding='utf-8')
+        source = self.root / 'engine.c'
+        target = self.bin / self.env['EXE_NAME']
+        program = r'''#include <stdio.h>
+int write_file(const char *name, const void *data, size_t len) {
+    FILE *f = fopen(name, "wb");
+    if (!f) return 1;
+    int ok = fwrite(data, 1, len, f) == len;
+    return fclose(f) || !ok;
+}
+int main(void) {
+    const unsigned char signal[] = {124, 252, 0, 128, 224, 252, 18, 253};
+    const unsigned char cells[] = {1, 0, 0, 128, 1, 0, 1, 0};
+    const char index[] = "UTM 50\nRSRP.dem 0 2 0 2 1\nDLRSSINR.dem 0 2 0 2 1\nBESTSERVER.dem 0 2 0 2 1\n";
+    puts("Completed synthetic prediction");
+    if (write_file("uplan.log", "finished", 8)) return 1;
+    return write_file("PRED/index.txt", index, sizeof(index) - 1) ||
+           write_file("PRED/cellid.csv", "1,cell\n", 7) ||
+           write_file("PRED/RSRP.dem", signal, sizeof(signal)) ||
+           write_file("PRED/DLRSSINR.dem", signal, sizeof(signal)) ||
+           write_file("PRED/BESTSERVER.dem", cells, sizeof(cells));
+}
+'''
+        source.write_text(program.replace('PRED/', pred.relative_to(self.bin).as_posix() + '/'), encoding='utf-8')
+        built = subprocess.run(['gcc', str(source), '-o', str(target)], capture_output=True, timeout=30)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        guard = RuntimeGuard()
+        runner = core.Runner(guard=guard, history=RunHistory(self.root / 'runs'))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(core, 'RUNTIME', guard))
+            stack.enter_context(patch.object(core, 'RUNNER', runner))
+            stack.enter_context(patch.object(core, 'load_env', side_effect=lambda: dict(self.env)))
+            stack.callback(runner.shutdown)
+            server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Handler))
+            worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01})
+            worker.start()
+            stack.callback(worker.join, 2)
+            stack.callback(server.shutdown)
+            base = f'http://127.0.0.1:{server.server_port}/api/'
+            body = dict(schema=self.schema.name, func='pred', task_id='007')
+            with urlopen(Request(base + 'run', data=json.dumps(body).encode()), timeout=10) as response:
+                started = json.load(response)
+            sid = started['sid']
+            self.assertTrue(runner.sessions[sid]['done_event'].wait(10))
+            self.assertFalse(guard.snapshot()['busy'])
+            record = RunHistory(runner.history.root).get(sid)
+            self.assertEqual(record['result']['verdict'], 'success', record['result'])
+            self.assertEqual(record['archive']['status'], 'complete', record['archive'])
+            self.assertEqual(Path(record['snapshots'][0]['archive_path']).read_bytes(), checked_xml)
+            log = next(item for item in record['archive']['files'] if item['kind'] == 'engine_log')
+            self.assertEqual(Path(log['archive_path']).read_bytes(), b'finished')
+            self.assertEqual(log['attribution'], 'changed_during_run')
+            with urlopen(base + f'results?sid={sid}', timeout=10) as response:
+                self.assertEqual(json.load(response)['current_files']['status'], 'matched')
+            (pred / 'RSRP.dem').write_bytes(b'\x01' * 8)
+            with urlopen(base + f'results?sid={sid}', timeout=10) as response:
+                result = json.load(response)
+            self.assertEqual(result['historical_verdict'], 'success')
+            self.assertEqual(result['current_files']['status'], 'changed')
+
+    def test_editor_check_releases_project_lock_during_file_inspection(self):
+        import core
+        from server import Api, PROJECT_LOCK
+        entered, finish = threading.Event(), threading.Event()
+        reports = []
+        def inspect(*args, **kwargs):
+            entered.set()
+            finish.wait(5)
+            return core.PROJECT_CONTEXT.get()
+        with patch.object(core, 'load_env', return_value=self.env), patch.object(core, 'check_run', side_effect=inspect):
+            worker = threading.Thread(target=lambda: reports.append(Api.preflight(dict(editor=True))))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                acquired = PROJECT_LOCK.acquire(timeout=1)
+                if acquired:
+                    PROJECT_LOCK.release()
+                self.assertTrue(acquired)
+            finally:
+                finish.set()
+                worker.join(3)
+        self.assertEqual(reports, [self.env])
+
     def test_ground_context_is_json_serializable_and_read_only(self):
         self.run_check()
         before = {str(p): (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob('*') if p.is_file()}
@@ -94,7 +221,8 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(Path(context['pred_dir']), self.bin / 'results/fixture/pred/007')
         self.assertEqual(Path(context['models_dir']), self.bin / 'results/fixture/models_task007')
         self.assertEqual(context['params']['MaxCalcHeight'], '10')
-        self.assertEqual(len(context['schema_digest']), 64)
+        from run_files import checked_schema_bytes
+        self.assertEqual(checked_schema_bytes(context), self.schema.read_bytes())
         json.dumps(report, allow_nan=False)
         after = {str(p): (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob('*') if p.is_file()}
         self.assertEqual(before, after)

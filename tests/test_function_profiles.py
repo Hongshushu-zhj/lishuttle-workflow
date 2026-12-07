@@ -99,15 +99,17 @@ class FunctionProfileTests(unittest.TestCase):
             self.assertTrue(result['files'])
             self.assertIn('Prediction/src/PredParams.cpp', result['files'])
 
-    def test_changed_source_cannot_be_reported_as_verified(self):
+    def test_present_sources_do_not_imply_a_review_of_the_current_version(self):
         from function_profiles import source_review
         with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder) / 'Prediction/src/PredParams.cpp'
-            source.parent.mkdir(parents=True)
-            source.write_text('// different engine version', encoding='utf-8')
+            files = source_review('pred', folder)['files']
+            for name in files:
+                source = Path(folder) / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text('// local engine version', encoding='utf-8')
             result = source_review('pred', folder)
-            self.assertEqual(result['status'], 'changed')
-            self.assertIn('Prediction/src/PredParams.cpp', result['changed'])
+            self.assertEqual(result['status'], 'available')
+            self.assertEqual(result['missing'], [])
 
     def test_antenna_smoothing_requires_both_numeric_scales(self):
         one = self.rows(self.catalog('pred', FourierScale='1', AntGainCalced='true'))

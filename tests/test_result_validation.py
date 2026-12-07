@@ -112,11 +112,10 @@ class ResultValidationTests(unittest.TestCase):
         self.assertEqual(result['process'].get('exit'), 0)
         self.assertTrue(all('rel' in item and 'size' in item for item in result['files']))
 
-    def test_snapshot_contains_hash_and_time_and_detects_same_size_rewrite(self):
+    def test_snapshot_detects_same_size_rewrite_with_original_timestamp(self):
         self.outdoor()
         baseline = self.api().snapshot(self.ctx)
         item = baseline['files'][str((self.pred / 'RSRP.dem').resolve())]
-        self.assertEqual(len(item['sha256']), 64)
         self.assertIn('mtime_ns', item)
         self.raster('RSRP.dem', (-901, -32768, -800, -750))
         os.utime(self.pred / 'RSRP.dem', ns=(item['mtime_ns'], item['mtime_ns']))
@@ -347,7 +346,7 @@ class ResultValidationTests(unittest.TestCase):
         self.write(Path(self.ctx['models_dir']) / 'cells/demo.xml', self.model_xml('a'))
         self.assertEqual(self.result(lines=[self.line()])['verdict'], 'success')
 
-    def test_multichunk_raster_statistics_and_hashes(self):
+    def test_multichunk_raster_statistics(self):
         self.outdoor()
         values = (-900,) * (1024 * 1024 // 2 + 3)
         self.raster('RSRP.dem', values)
@@ -753,13 +752,13 @@ class ResultValidationTests(unittest.TestCase):
         self.general_model()
         self.cell_model('a')
         api = self.api()
-        original = api._fingerprint
+        original = api.copy_content
         blocked = (self.models / 'cells/city.xml').resolve()
-        def read(path):
+        def read(path, destination):
             if path == blocked:
                 raise PermissionError('synthetic denied current model')
-            return original(path)
-        with patch.object(api, '_fingerprint', side_effect=read):
+            return original(path, destination)
+        with patch.object(api, 'copy_content', side_effect=read):
             result = self.result(lines=[self.line(), 'The calibration of the general model completed!'])
         self.assertEqual(result['verdict'], 'partial')
         self.assertTrue(any(item['code'] == 'ARTIFACT_READ' and item.get('model_kind') == 'cells' for item in result['issues']))
@@ -788,6 +787,78 @@ class ResultValidationTests(unittest.TestCase):
         result = self.result(lines=[self.line(), 'The calibration of the general model completed!'])
         self.assertEqual(result['verdict'], 'partial')
         self.assertTrue(any(item['code'] == 'EMPTY_FILE' and item.get('model_kind') == 'general' for item in result['issues']))
+
+
+class ResultCardFlowTests(ResultValidationTests):
+    def test_calibration_compares_only_same_persisted_model_and_field(self):
+        self.ctx['func'] = 'cali'
+        model = self.models/'cells/EnsembleModelX.xml'
+        old = self.model_xml('a','b'); self.write(model,old)
+        base = self.api().snapshot(self.ctx)
+        self.calibration()
+        updated = old.replace('<K0>1</K0>','<K0>4</K0>').replace('ID="2"','ID="7"')
+        self.write(model,updated)
+        report = self.result(base,lines=['Calibration site(a): grid count=30, success=Y, update=Y, code=0x0.'])
+        changes = report['business']['model_changes']
+        self.assertEqual([(v['name'],v['field'],v['old'],v['current']) for v in changes],[('a','K0',1,4)])
+
+    def test_four_functions_report_current_missing_and_unconfirmed(self):
+        for func in ('pred','predindoor','commsensing','cali'):
+            with self.subTest(func=func), tempfile.TemporaryDirectory() as folder:
+                root=Path(folder)
+                self.pred=root/'pred/7'; self.dt=root/'dt'; self.models=root/'models'
+                self.ctx.update(func=func,pred_dir=str(self.pred),out_dir=str(root),dt_dir=str(self.dt),models_dir=str(self.models),mode=dict(effective='ground'))
+                base=self.api().snapshot(self.ctx)
+                lines=[]
+                if func=='predindoor': self.indoor(); filename=self.pred/'DLRSSINR_1.dem'
+                elif func=='cali':
+                    self.calibration(); filename=self.dt/'demo_cell_summary.csv'
+                    self.write(self.models/'cells/EnsembleModelX.xml',self.model_xml('a'))
+                    lines=['Calibration site(a): grid count=30, success=Y, update=Y, code=0x0.']
+                else:
+                    self.outdoor(func); filename=self.pred/('SCR.dem' if func=='commsensing' else 'DLRSSINR.dem')
+                normal=self.result(base,lines=lines)
+                self.assertEqual(normal['verdict'],'success',normal['issues'])
+                unknown=self.api().validate(self.ctx,None,lines,0)
+                self.assertEqual(unknown['verdict'],'unconfirmed',unknown['issues'])
+                filename.unlink()
+                missing=self.result(base,lines=lines)
+                self.assertTrue(any(i['code']=='REQUIRED_FILE' and i['path']==str(filename) for i in missing['issues']),missing['issues'])
+                if func!='cali':
+                    self.assertTrue(any(r['status']=='missing' and r['path']==str(filename) for r in missing['business']['metrics']))
+
+
+class ResultCardTests(unittest.TestCase):
+    def test_metrics_are_separate_and_old_or_missing_files_have_no_ratio(self):
+        from result_validation import prediction_summary
+        checked = [dict(path='RSRP_2.dem', metric='RSRP', region=0, layer=2, valid=3, invalid=1, changed=True),
+                   dict(path='DLRSSINR_2.dem', metric='DLRSSINR', region=0, layer=2, valid=1, invalid=3, changed=True),
+                   dict(path='RSRP_3.dem', metric='RSRP', region=0, layer=3, valid=3, invalid=1, changed=False),
+                   dict(path='RSRP_4.dem', metric='RSRP', region=0, layer=4, valid=0, invalid=0, changed=True),
+                   dict(path='RSRP_5.dem', metric='RSRP', region=0, layer=5, changed=False)]
+        rows = prediction_summary('predindoor',checked,[dict(code='REQUIRED_FILE',path='RSRP_5.dem',metric='RSRP',region=0,layer=5)],True)
+        self.assertEqual([r['ratio'] for r in rows],[.75,.25,None,None,None])
+        self.assertEqual(rows[2]['status'],'old'); self.assertEqual(rows[4]['status'],'missing')
+        self.assertIsNone(prediction_summary('predindoor',checked,[],False)[0]['ratio'])
+
+    def test_expected_communication_and_sensing_metrics_use_actual_task(self):
+        from result_validation import prediction_summary
+        issues = [dict(code='INDEX_PRODUCT',path='SCR.dem',metric='SCR',region=1,layer=0)]
+        rows = prediction_summary('commsensing',[dict(path='ECHORP.dem',metric='ECHORP',region=1,layer=0,valid=2,invalid=0,changed=True)],issues,True)
+        self.assertEqual([(r['family'],r['metric'],r['status']) for r in rows], [('sensing','ECHORP','current'),('sensing','SCR','missing')])
+        self.assertEqual(prediction_summary('pred',[dict(path='RSRP.dem',metric='RSRP',valid=0,invalid=4,changed=True)],[],True)[0]['status'],'all_invalid')
+
+    def test_building_export_missing_old_new_and_unconfirmed(self):
+        from result_validation import building_state, building_before
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory)/'building.txt'; context=dict(out_dir=directory)
+            before = building_before(context)
+            self.assertEqual(building_state(context,before)['status'],'missing')
+            p.write_bytes(b'old'); self.assertEqual(building_state(context,before)['status'],'current')
+            old = building_before(context)
+            self.assertEqual(building_state(context,old)['status'],'old')
+            p.write_bytes(b'new'); self.assertEqual(building_state(context,old)['status'],'current')
+            self.assertEqual(building_state(context,None)['status'],'unconfirmed')
 
 
 if __name__ == '__main__':

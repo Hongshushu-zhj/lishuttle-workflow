@@ -6,18 +6,21 @@ An exit code, modification time or task-level completion line cannot attribute
 an unchanged final product to a run.
 """
 
+import base64
 import csv
-import hashlib
 import io
 import math
 from pathlib import Path
 import re
 import struct
+import tempfile
 import xml.etree.ElementTree as ET
 
+from run_files import CHUNK as _CHUNK, copy_content, same_content
 
-_CHUNK = 1024 * 1024
-_OUTDOOR = re.compile(r'^(RSRP|DLRSSINR|BESTSERVER|ECHORP|SCR)(\d*)\.dem$', re.I)
+
+_MODEL_FIELDS = ('K0','Knear','Kfar','K0_nlos','Knear_nlos','Kfar_nlos')
+_OUTDOOR = re.compile(r'^(RSRP|DLRSSINR|BESTSERVER|ECHORP|SCR|LOS)(\d*)\.dem$', re.I)
 _INDOOR = re.compile(r'^(RSRP|DLRSSINR)_(-?\d+)\.dem$', re.I)
 _SITE = re.compile(r'Calibration site\((.*?)\):\s*grid count=(\d+),\s*success=([YN]),\s*update=([YN]),\s*code=0x([\da-fA-F]+)\.')
 
@@ -26,22 +29,38 @@ def _path(value):
     return Path(value).resolve() if value else None
 
 
-def _fingerprint(path):
-    """Hash streams rather than allocating an entire raster or model file."""
-    before = path.stat()
-    digest = hashlib.sha256()
-    with path.open('rb') as handle:
-        for chunk in iter(lambda: handle.read(_CHUNK), b''):
-            digest.update(chunk)
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise OSError('文件在读取期间发生变化')
-    return dict(path=str(path), size=after.st_size, mtime_ns=after.st_mtime_ns,
-                sha256=digest.hexdigest())
+class RunSnapshot(dict):
+    """Keep private copies outside the JSON report for the lifetime of a run."""
+    def __init__(self):
+        super().__init__()
+        self.storage = tempfile.TemporaryDirectory(prefix='lishuttle-products-')
+        self.before = {}
+        self.validated = {}
+        self.sequence = 0
+
+    def capture(self, path, copies):
+        self.sequence += 1
+        target = Path(self.storage.name) / str(self.sequence)
+        try:
+            with target.open('xb') as stream:
+                info = copy_content(path, stream)
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
+        copies[str(path)] = target
+        return dict(path=str(path), **info)
+
+    def reset_validated(self):
+        for path in self.validated.values():
+            path.unlink(missing_ok=True)
+        self.validated.clear()
+
+    def close(self):
+        self.storage.cleanup()
 
 
 def _candidates(context):
-    """Only final artifacts; do not hash potentially enormous ray/cache trees."""
+    """Only final artifacts; omit potentially enormous ray/cache trees."""
     found = set()
     prefix = context.get('task_name') or ''
     reports = ('meas.anchor', 'clean_grids.csv', 'propmodel_ana.csv')
@@ -67,8 +86,53 @@ def _candidates(context):
     return sorted(found, key=str)
 
 
+def building_before(context):
+    root = _path(context.get('out_dir'))
+    if root is None:
+        return dict(status='unconfirmed')
+    path = root / 'building.txt'
+    try:
+        if path.resolve() != path or path.is_symlink():
+            return dict(status='unconfirmed', path=str(path))
+        with path.open('rb') as stream:
+            data = stream.read(_CHUNK + 1)
+        if len(data) > _CHUNK:
+            return dict(status='oversize', path=str(path), size=path.stat().st_size)
+        return dict(status='read', path=str(path), data=base64.b64encode(data).decode('ascii'))
+    except FileNotFoundError:
+        return dict(status='missing', path=str(path))
+    except OSError:
+        return dict(status='unconfirmed', path=str(path))
+
+
+def building_state(context, before):
+    after = building_before(context)
+    status = after['status']
+    if status == 'read' and not after['data']:
+        status = 'empty'
+    elif status in ('read', 'oversize'):
+        if not before or before.get('path') != after['path']:
+            status = 'unconfirmed'
+        elif before['status'] == 'missing' or (status == 'read' and before['status'] == 'read' and after['data'] != before['data']):
+            status = 'current'
+        elif status == 'read' and before['status'] == 'read':
+            status = 'old'
+        else:
+            status = 'unconfirmed'
+    return dict(status=status, path=after.get('path',''))
+
+
 def snapshot(context):
-    """Capture the content baseline before launch; the return value is JSON safe."""
+    """Copy existing products for exact comparison after launch."""
+    captured = RunSnapshot()
+    try:
+        return _snapshot(context, captured)
+    except BaseException:
+        captured.close()
+        raise
+
+
+def _snapshot(context, captured):
     files, issues = {}, []
     try:
         paths = _candidates(context)
@@ -77,7 +141,7 @@ def snapshot(context):
         issues.append(dict(code='BASELINE_READ', path='', message='运行前基线读取失败：' + str(exc)))
     for path in paths:
         try:
-            files[str(path)] = _fingerprint(path)
+            files[str(path)] = captured.capture(path, captured.before)
         except OSError as exc:
             issues.append(dict(code='BASELINE_READ', path=str(path), message='运行前基线读取失败：' + str(exc)))
     bin_models = _path(context.get('bin_dir'))
@@ -87,8 +151,13 @@ def snapshot(context):
                                if path.is_file() and path.name.endswith('.xml'))
     records = (context.get('engineering') or {}).get('records')
     fixed_records = [dict(record) for record in records] if isinstance(records, list) and all(isinstance(record, dict) for record in records) else None
-    return dict(version=1, files=files, issues=issues, general_model_files=general_files,
-                engineering_records=fixed_records)
+    captured.update(version=2, files=files, issues=issues, general_model_files=general_files,
+                    engineering_records=fixed_records)
+    if context.get('func') == 'cali':
+        captured['model_values'] = model_values_before(context, paths, files, captured.before)
+    if context.get('func') == 'predindoor':
+        captured['building'] = building_before(context)
+    return captured
 
 
 def _text(path):
@@ -101,6 +170,69 @@ def _text(path):
         except UnicodeDecodeError:
             pass
     raise ValueError('无法识别元数据文本编码')
+
+
+def _model_rows(models, version):
+    rows = []
+    for model in models:
+        model_id = int(model.get('ID',''))
+        name = model.findtext('ModelName')
+        if not name or any(len(model.findall(field)) != 1 for field in _MODEL_FIELDS):
+            continue
+        values = {field:float(model.findtext(field)) for field in _MODEL_FIELDS}
+        if not all(math.isfinite(value) and abs(value) <= 3.4028235e38 for value in values.values()):
+            continue
+        scene = [model.findtext(field) for field in ('Frequency','City','Features')] if version == 1 else []
+        if all(scene):
+            rows.append(dict(identity=[version,model_id,name,*scene],values=values))
+    return rows
+
+
+def model_values_before(context, paths, files, copies):
+    root = _path(context.get('models_dir'))
+    if root is None:
+        return {}
+    result, remaining = {}, 2 * _CHUNK
+    for path in paths:
+        info = files.get(str(path))
+        if not info or path.suffix != '.xml' or not path.is_relative_to(root) or not 0 < info['size'] <= min(remaining,256*1024):
+            continue
+        remaining -= info['size']
+        try:
+            text = re.sub(r'<\?xml\s.*?\?>', '', _text(copies[str(path)]), flags=re.S)
+            doc = ET.fromstring('<artifact>' + text + '</artifact>')
+            versions = doc.findall('ModelVersion')
+            first = path.relative_to(root).parts[0]
+            version = 1 if first == 'scenes' else 0
+            if len(versions) != 1 or (versions[0].text or '').strip() != str(version):
+                continue
+            models = doc.findall('./PropagationCategory[@name="LiShuttleModel"]/Model')
+            ids = [int(model.get('ID','')) for model in models]
+            if len(set(ids)) != len(ids) or any(not 0 <= value <= 2147483647 for value in ids):
+                continue
+            result[str(path)] = _model_rows(models,version)
+        except (OSError,ValueError,ET.ParseError):
+            continue
+    return result
+
+
+def calibration_changes(check, business):
+    kinds = business.get('model_kinds', {})
+    duplicate = set(business.get('duplicate_site_names', []))
+    confirmed = {'cells':{item['cell_id'] for item in kinds.get('cells', {}).get('verified_objects',[]) if item['site'] not in duplicate}}
+    for kind in ('general','scenes'):
+        outcome = kinds.get(kind,{})
+        confirmed[kind] = {item.get('name') for item in outcome.get('items',[]) if outcome.get('updated') and item.get('status') == 'success'}
+    changes = []
+    for path, (kind, rows) in check.model_values.items():
+        old = {tuple(item['identity']):item['values'] for item in check.baseline_metadata['model_values'][path]}
+        for item in rows:
+            key = tuple(item['identity'])
+            if key not in old or key[2] not in confirmed.get(kind, set()):
+                continue
+            changes.extend(dict(name=key[2],id=key[1],kind=kind,path=path,field=field,old=old[key][field],current=value)
+                           for field,value in item['values'].items() if old[key][field] != value)
+    return changes
 
 
 def _geometry(tokens):
@@ -120,13 +252,16 @@ def _geometry(tokens):
 
 
 class _Check:
-    def __init__(self, context, baseline):
+    def __init__(self, context, baseline, captured):
         self.context = context
         self.baseline_metadata = baseline if isinstance(baseline, dict) else {}
         self.baseline = baseline.get('files', {}) if isinstance(baseline, dict) else {}
         self.issues = []
         self.checked = []
-        self.fingerprints = {}
+        self.captured = captured
+        self.files = {}
+        self.freshness = {}
+        self.model_values = {}
         self.unknown = False
         if not isinstance(baseline, dict) or 'files' not in baseline or baseline.get('issues'):
             self.uncertain('BASELINE_UNKNOWN', '缺少完整的本次运行前产物基线，不能确认结果归属。')
@@ -139,16 +274,37 @@ class _Check:
         self.unknown = True
         self.issue(code, message, path, severity='warning', **where)
 
+    def observe(self, path):
+        key = str(path)
+        if key not in self.files:
+            self.files[key] = self.captured.capture(path, self.captured.validated)
+        return self.files[key]
+
+    def read_path(self, path):
+        return self.captured.validated[str(path.resolve())]
+
+    def freshness_of(self, path):
+        key = str(path)
+        if key not in self.freshness:
+            self.observe(path)
+            previous = self.captured.before.get(key)
+            if previous is not None:
+                changed = not same_content(previous, self.read_path(path))
+            elif key in self.baseline or self.baseline_metadata.get('issues') or 'files' not in self.baseline_metadata:
+                changed = None
+            else:
+                changed = True
+            self.freshness[key] = changed
+        return self.freshness[key]
+
     def changed(self, path, model_kind=None):
         """Inspect freshness before deciding a historical file is applicable."""
         path = path.resolve()
         try:
-            info = self.fingerprints.get(str(path))
-            if info is None:
-                info = _fingerprint(path)
-                self.fingerprints[str(path)] = info
-            previous = self.baseline.get(str(path))
-            return previous is None or previous.get('sha256') != info['sha256']
+            current = self.freshness_of(path)
+            if current is None:
+                self.uncertain('BASELINE_UNKNOWN', '缺少运行前的文件副本，无法确认产物归属。', path)
+            return current is True
         except OSError:
             if model_kind:
                 # A new or observably modified required model that cannot be
@@ -176,17 +332,16 @@ class _Check:
         entry = dict(path=str(path), changed=False, **where)
         self.checked.append(entry)
         try:
-            info = self.fingerprints.get(str(path))
-            if info is None:
-                info = _fingerprint(path)
-                self.fingerprints[str(path)] = info
-            entry.update(size=info['size'], sha256=info['sha256'])
-            previous = self.baseline.get(str(path))
-            entry['changed'] = previous is None or previous.get('sha256') != info['sha256']
+            info = self.observe(path)
+            entry['size'] = info['size']
+            freshness = self.freshness_of(path)
+            entry['changed'] = freshness is True
             if not info['size']:
                 self.issue('EMPTY_FILE', '必需产物为空文件。', path, **where)
                 return None
-            if current and not entry['changed']:
+            if current and freshness is None:
+                self.uncertain('BASELINE_UNKNOWN', '缺少运行前的文件副本，无法确认产物归属。', path, **where)
+            elif current and not entry['changed']:
                 self.uncertain('NO_CURRENT_ARTIFACT', '文件内容与运行前一致，不能确认由本次运行生成。', path, **where)
             return entry
         except FileNotFoundError:
@@ -201,7 +356,7 @@ def _index(check, root, indoor):
     if not check.file(path):
         return 'missing', {}
     try:
-        lines = [line.split() for line in _text(path).splitlines() if line.strip()]
+        lines = [line.split() for line in _text(check.read_path(path)).splitlines() if line.strip()]
         if not lines:
             raise ValueError('索引为空')
         utm = lines[0][0] == 'UTM'
@@ -248,7 +403,7 @@ def _mapping(check, root):
         return set()
     ids = set()
     try:
-        for row in csv.reader(io.StringIO(_text(path))):
+        for row in csv.reader(io.StringIO(_text(check.read_path(path)))):
             if not row:
                 continue
             if len(row) < 2 or not row[1].strip():
@@ -273,11 +428,9 @@ def _raster(check, path, geometry, ids=None, allow_empty=False, **where):
         check.issue('RASTER_SIZE', f"应为 {geometry['expected_bytes']} 字节，实际为 {entry['size']} 字节。", path, **where)
         return
     valid, invalid, minimum, maximum, unmapped = 0, 0, None, None, 0
-    digest = hashlib.sha256()
     try:
-        with path.open('rb') as handle:
+        with check.read_path(path).open('rb') as handle:
             for chunk in iter(lambda: handle.read(_CHUNK), b''):
-                digest.update(chunk)
                 for (value,) in struct.iter_unpack('<h', chunk):
                     if value == -32768:
                         invalid += 1
@@ -287,8 +440,6 @@ def _raster(check, path, geometry, ids=None, allow_empty=False, **where):
                         maximum = value if maximum is None else max(maximum, value)
                         if ids is not None and (value == 0 or value not in ids):
                             unmapped += 1
-        if digest.hexdigest() != entry['sha256']:
-            check.issue('ARTIFACT_CHANGED', '栅格在校验期间发生变化。', path, **where)
         entry.update(valid=valid, invalid=invalid, minimum=minimum, maximum=maximum, unmapped=unmapped)
         if not valid and not allow_empty:
             check.issue('NO_VALID_CELLS', '栅格全部为 -32768 无效值，没有可用网格。', path, **where)
@@ -330,17 +481,18 @@ def _prediction(check, lines):
                 name = f'{product}_{floor}.dem'
                 geometry = entries.get(name, entries.get('*'))
                 if geometry is None:
-                    check.issue('INDEX_PRODUCT', '索引缺少本楼层必需的室内预测产物。', root / 'index.txt', layer=floor)
+                    check.issue('INDEX_PRODUCT', '索引缺少本楼层必需的室内预测产物。', root / name, metric=product, region=0, layer=floor)
                     continue
-                _raster(check, root / name, geometry, layer=floor, region=0)
+                _raster(check, root / name, geometry, layer=floor, region=0, metric=product)
         return dict(status='checked', floors=len(floors)), fmt
 
     ids = _mapping(check, root)
     products = ('RSRP', 'DLRSSINR', 'BESTSERVER') if context.get('func') == 'pred' else ('ECHORP', 'SCR')
+    optional = ('RSRP', 'DLRSSINR', 'BESTSERVER', 'LOS') if context.get('func') == 'commsensing' else ()
     region_entries = {}
     for name, geometry in entries.items():
         match = _OUTDOOR.fullmatch(name)
-        if match[1].upper() in products:
+        if match[1].upper() in products + optional:
             region_entries.setdefault(int(match[2] or 0), {})[match[1].upper()] = (name, geometry)
     if not region_entries:
         check.uncertain('INDEX_PRODUCTS_UNKNOWN', '索引没有所选功能对应的已识别产物。', root / 'index.txt')
@@ -374,7 +526,7 @@ def _prediction(check, lines):
         reference = next(iter(group.values()))[1]
         for product in products:
             if product not in group:
-                check.issue('INDEX_PRODUCT', f'已计算区域缺少 {product} 索引条目。', root / 'index.txt', region=region, layer=0)
+                check.issue('INDEX_PRODUCT', f'已计算区域缺少 {product} 索引条目。', root / f'{product}{region or ""}.dem', metric=product, region=region, layer=0)
             elif group[product][1] != reference:
                 check.issue('INDEX_GRID_MISMATCH', '同一区域的配套指标使用了不同网格。', root / 'index.txt', region=region, layer=0)
         # Inspect the base before imposing a 3d cube. An entirely empty region
@@ -385,7 +537,12 @@ def _prediction(check, lines):
             if product in group:
                 name, geometry = group[product]
                 base.append(_raster(check, root / name, geometry, ids if product == 'BESTSERVER' else None,
-                                    allow_empty=effective == '3d', region=region, layer=0))
+                                    allow_empty=effective == '3d', region=region, layer=0, metric=product))
+        for product in optional:
+            if product in group:
+                name, geometry = group[product]
+                _raster(check, root / name, geometry, ids if product == 'BESTSERVER' else None,
+                        allow_empty=True, region=region, layer=0, metric=product)
         checked_layers += 1
         if effective == '3d' and len(base) == len(products) and all(entry and entry.get('valid') == 0 for entry in base):
             empty_regions.append(region)
@@ -427,11 +584,11 @@ def _prediction(check, lines):
                 check.uncertain('FLOOR_OUTPUT_UNCONFIRMED', '仅存在地面产物，尚不能确认本区域建筑楼层的实际计算情况。', root, region=region)
         for layer, folder in layers:
             checked_layers += 1
-            for product in products:
+            for product in products + optional:
                 if product in group:
                     name, geometry = group[product]
                     _raster(check, folder / name, geometry, ids if product == 'BESTSERVER' else None,
-                            allow_empty=layer > 0 and effective in ('floor', 'building'), region=region, layer=layer)
+                            allow_empty=product in optional or effective in ('floor','building'), region=region, layer=layer, metric=product)
     return dict(status='checked', regions=len(region_entries), layers=checked_layers,
                 omitted_regions=omitted, empty_regions=empty_regions), fmt
 
@@ -447,7 +604,7 @@ def _xml(check, path, current=False, model_kind=None):
         return None
     try:
         # TinyXML writes sibling roots (version + propagation categories).
-        text = re.sub(r'<\?xml\s.*?\?>', '', _text(path), flags=re.S)
+        text = re.sub(r'<\?xml\s.*?\?>', '', _text(check.read_path(path)), flags=re.S)
         root = ET.fromstring('<artifact>' + text + '</artifact>')
         if not list(root):
             raise ValueError('XML 模型片段没有元素')
@@ -495,7 +652,7 @@ def _xml(check, path, current=False, model_kind=None):
                 raise ValueError('ModelName 重复，模型身份不唯一')
             identifiers.add(identifier)
             names.add(name)
-            for field in ('K0', 'Knear', 'Kfar', 'K0_nlos', 'Knear_nlos', 'Kfar_nlos'):
+            for field in _MODEL_FIELDS:
                 value = model.findtext(field)
                 if value is None or not math.isfinite(float(value)) or abs(float(value)) > 3.4028235e38:
                     raise ValueError(f'{name} 缺少有效有限系数 {field}')
@@ -518,6 +675,8 @@ def _xml(check, path, current=False, model_kind=None):
                             raise ValueError(f'{name}/{group_name}/{field} 的统计量无效')
             entry['model_names'].append(name)
         entry.update(model_version=version, model_format='LiShuttleModel', model_ids=sorted(identifiers))
+        if entry['changed'] and entry['path'] in check.baseline_metadata.get('model_values',{}):
+            check.model_values[entry['path']] = (model_kind,_model_rows(models,version))
     except (ValueError, OverflowError) as exc:
         entry['invalid'] = True
         check.issue('MODEL_STRUCTURE', '已核实的模型结构或必要参数无效：' + str(exc), path, **where)
@@ -529,7 +688,7 @@ def _csv_report(check, path, current=False):
     if not entry:
         return
     try:
-        rows = csv.reader(io.StringIO(_text(path)))
+        rows = csv.reader(io.StringIO(_text(check.read_path(path))))
         header = next(rows, [])
         if len(header) < 2:
             raise ValueError('报告缺少已识别的 CSV 表头')
@@ -560,7 +719,7 @@ def _clean_grids(check, dt):
     error = None
     for encoding in ('utf-8-sig', 'gb18030'):
         try:
-            with path.open('r', encoding=encoding, newline='') as handle:
+            with check.read_path(path).open('r', encoding=encoding, newline='') as handle:
                 rows = csv.reader(handle, strict=True)
                 header = [value.replace('\0', '').strip() for value in next(rows, [])]
                 if header[:5] != ['PCTime', 'cellID', 'Lon', 'Lat', 'RSRP']:
@@ -882,21 +1041,53 @@ def _calibration(check, lines):
     # exist. Its absence is not a mandatory-product failure.
     if out and (out / 'CorrectionMeanVariance.xml').is_file():
         path = out / 'CorrectionMeanVariance.xml'
-        try:
-            current = _fingerprint(path)
-            previous = check.baseline.get(str(path))
-            if previous is None or previous.get('sha256') != current['sha256']:
-                _xml(check, path)
-        except OSError as exc:
-            check.issue('ARTIFACT_READ', '产物读取失败：' + str(exc), path)
+        if check.changed(path):
+            _xml(check, path)
     business['status'], business['counts'] = _aggregate_model_kinds(kinds)
     return business
 
 
+def prediction_summary(func, checked, issues, attributable):
+    failures = {(i.get('metric'), i.get('region'), i.get('layer'), i['path']): i['code']
+                for i in issues if i.get('metric') and i['code'] in ('INDEX_PRODUCT','REQUIRED_FILE','EMPTY_FILE','RASTER_SIZE','RASTER_READ','ARTIFACT_CHANGED','ARTIFACT_READ','ARTIFACT_OUTSIDE_ROOT','BESTSERVER_ID')}
+    rows = []
+    for entry in checked:
+        metric = entry.get('metric')
+        if not metric:
+            continue
+        region, layer, path = entry.get('region'), entry.get('layer'), entry['path']
+        code = failures.pop((metric, region, layer, path), None)
+        valid, invalid = entry.get('valid'), entry.get('invalid')
+        status = ('missing' if code == 'REQUIRED_FILE' else 'invalid' if code else 'unconfirmed' if not attributable
+                  else 'old' if not entry.get('changed') else 'unconfirmed' if valid is None or invalid is None or not valid + invalid
+                  else 'all_invalid' if not valid else 'current')
+        ratio = valid / (valid + invalid) if func == 'predindoor' and status in ('current','all_invalid') else None
+        rows.append(dict(metric=metric, family=_metric_family(metric), region=region, layer=layer,
+                         path=path, status=status, valid=valid, invalid=invalid, ratio=ratio))
+    for (metric, region, layer, path), code in failures.items():
+        rows.append(dict(metric=metric, family=_metric_family(metric), region=region, layer=layer, path=path,
+                         status='missing' if code in ('INDEX_PRODUCT','REQUIRED_FILE') else 'invalid', ratio=None))
+    return rows
+
+
+def _metric_family(metric):
+    return 'sensing' if metric in ('ECHORP','SCR','LOS') else 'communication'
+
+
 def validate(context, baseline, lines, exit_code, cancelled=False):
     """Separate process completion, artifact integrity and business usability."""
+    captured = baseline if isinstance(baseline, RunSnapshot) else RunSnapshot()
+    try:
+        captured.reset_validated()
+        return _validate(context, baseline, lines, exit_code, cancelled, captured)
+    finally:
+        if captured is not baseline:
+            captured.close()
+
+
+def _validate(context, baseline, lines, exit_code, cancelled, captured):
     lines = str(lines).splitlines() if isinstance(lines, str) else [str(line) for line in (lines or [])]
-    check = _Check(context, baseline)
+    check = _Check(context, baseline, captured)
     func = context.get('func')
     fmt = None
     business = dict(status='unconfirmed')
@@ -905,6 +1096,7 @@ def validate(context, baseline, lines, exit_code, cancelled=False):
             business, fmt = _prediction(check, lines)
         elif func == 'cali':
             business = _calibration(check, lines)
+            business['model_changes'] = calibration_changes(check,business)
         else:
             check.uncertain('FUNCTION_UNREVIEWED', '该功能尚无经过核实的结果校验规则，不能自动判为成功。')
     except (OSError, ValueError, TypeError) as exc:
@@ -928,13 +1120,18 @@ def validate(context, baseline, lines, exit_code, cancelled=False):
         verdict = 'cancelled'
     if func in ('pred', 'commsensing', 'predindoor'):
         business['status'] = 'unusable' if hard_errors else 'unconfirmed' if check.unknown else 'usable'
-        business['valid_cells'] = sum(entry.get('valid', 0) for entry in check.checked)
+        attributable = bool(isinstance(baseline,dict) and 'files' in baseline and not baseline.get('issues'))
+        business['metrics'] = prediction_summary(func, check.checked, check.issues, attributable)
+        if func != 'predindoor':
+            business['valid_cells'] = sum(entry.get('valid', 0) for entry in check.checked)
+        if func == 'predindoor':
+            business['building'] = building_state(context, check.baseline_metadata.get('building'))
     process = dict(exit=exit_code, exit_code=exit_code, status='cancelled' if cancelled else 'running' if exit_code is None else 'exited' if exit_code == 0 else 'failed', cancelled=bool(cancelled))
     directory = context.get('pred_dir' if func in ('pred', 'commsensing', 'predindoor') else 'out_dir', '')
     root = _path(directory)
     files = []
     checked_paths = {entry['path'] for entry in check.checked}
-    for path, info in sorted(check.fingerprints.items()):
+    for path, info in sorted(check.files.items()):
         if path not in checked_paths:
             continue
         file_path = Path(path)

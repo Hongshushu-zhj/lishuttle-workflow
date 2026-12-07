@@ -30,6 +30,7 @@ Windows 和 Linux 用的是同一个文件。
 """
 
 import glob
+from pathlib import Path
 import json
 import os
 import re
@@ -442,7 +443,7 @@ def render_project_sample(table, job, adjustments=None):
 
 
 def do_render(env, job, target, job_path, env_path, write_output=True,
-              attempt_id=None, receipt_path=None, backup_existing=True):
+              attempt_id=None, receipt_path=None, backup_existing=True, plan=None):
     table = build_table(env, job)
 
     schema_names = [n.strip() for n in table["SCHEMA_NAME"].split(",") if n.strip()]
@@ -464,7 +465,7 @@ def do_render(env, job, target, job_path, env_path, write_output=True,
         existing = None
         if table.get('SCHEMA_SOURCE'):
             try:
-                existing = render_existing(table)
+                existing = render_existing(table, include_token=plan is None)
             except ValueError as exc:
                 sys.exit(f'[错误] {exc}')
             rendered, source = existing['text'], existing['source']
@@ -487,7 +488,8 @@ def do_render(env, job, target, job_path, env_path, write_output=True,
         actual = ET.fromstring(rendered)
         actual_paths = {tag: actual.findtext(tag) or '' for tag in LOCAL_PATHS if actual.find(tag) is not None}
         apply_xml_paths(table, actual_paths)
-        os.makedirs(table["RUNTIME_SCHEMA_DIR"], exist_ok=True)
+        if plan is None:
+            os.makedirs(table["RUNTIME_SCHEMA_DIR"], exist_ok=True)
         if existing:
             for name in schema_names:
                 destination = os.path.join(table['RUNTIME_SCHEMA_DIR'], name)
@@ -534,9 +536,10 @@ def do_render(env, job, target, job_path, env_path, write_output=True,
         }
         mpath = manifest_path_for(table)
         rendered_bytes = rendered.encode('utf-8')
-        manifest['generation'] = dict(attempt_id=attempt_id, schemas=[
-            dict(path=to_slash(os.path.abspath(path)),
-                 revision=hashlib.sha256(rendered_bytes).hexdigest()) for path in written])
+        if plan is None:
+            manifest['generation'] = dict(attempt_id=attempt_id, schemas=[
+                dict(path=to_slash(os.path.abspath(path)),
+                     revision=hashlib.sha256(rendered_bytes).hexdigest()) for path in written])
 
     elif table.get('SCHEMA_SOURCE'):
         details = runtime_details(os.path.join(table['RUNTIME_SCHEMA_DIR'], schema_names[0]), table['EXE_DIR'])
@@ -585,6 +588,13 @@ def do_render(env, job, target, job_path, env_path, write_output=True,
             ("场景配置", table["SCENE_SETTINGS_FILE"], False),
         ]
 
+    if plan is not None:
+        missing_required = [label for label,path,required in checks if required and not os.path.isfile(path) and not plan.writes.get(Path(path).absolute())]
+        for path in written: plan.write(path, rendered_bytes, '生成本地运行 XML', backup=True)
+        plan.write(mpath, json.dumps(manifest, ensure_ascii=False, indent=2).encode(), '记录装配来源', backup=True)
+        return dict(source=source, destination=written[0], runtime_name=actual.get('name'), out_dir=out_dir,
+                    changes=manifest['path_changes'], warnings=missing_required, missing_inputs=missing_required)
+
     print(f"任务单    : {table['JOB_NAME']}")
     print(f"目标环境  : {target}")
     print(f"运行参数  : -f {table['FUNC']} -t {table.get('TASK_ID') or '0'}"
@@ -618,6 +628,7 @@ def do_render(env, job, target, job_path, env_path, write_output=True,
         if not ok and required:
             missing_required.append(label)
     print()
+
 
     if write_output:
         # One controlled operation: any write/replace error restores all targets.

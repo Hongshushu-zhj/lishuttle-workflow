@@ -26,7 +26,7 @@ function fixture() {
     post:async (endpoint,body)=>{calls.push({endpoint,body});return {};},
   });
   context.respond = async endpoint => endpoint === 'runtime_state' ? {busy:false,phase:'idle'} : {};
-  vm.runInContext(fs.readFileSync('platform/frontend/runtime-session.js','utf8'),context);
+  for (const file of ['editors','runtime-session']) vm.runInContext(fs.readFileSync(`platform/frontend/${file}.js`,'utf8'),context);
   return {nodes,element,state,context,calls,downloads,timers,run:code=>vm.runInContext(code,context),
     poll:async()=>timers.get(state.pollTimer || state.historyPollTimer)()};
 }
@@ -83,8 +83,10 @@ test('选择历史仅绑定结果与日志，不改变当前装配；历史成�
   assert.match(f.element('result-validation').textContent,/当时验证结果：成功/);
   assert.match(f.element('result-validation').textContent,/当前文件.*已变化/);
   await f.run('openRunArchive()');
-  assert.equal(f.calls.at(-1).endpoint,'open_folder');
-  assert.equal(f.calls.at(-1).body.path,'history/8');
+  assert.equal(f.calls.at(-1).endpoint,'open_result_directory');
+  assert.equal(f.calls.at(-1).body.sid,8);
+  assert.equal(f.calls.at(-1).body.kind,'archive');
+  assert.equal('path' in f.calls.at(-1).body,false);
 });
 
 test('其他实例占用时不绑定本地会话控制台',()=>{
@@ -236,7 +238,8 @@ test('较晚返回的上一会话结果不覆盖当前选择',async()=>{
   await pending;
   assert.match(f.element('result-status').textContent,/会话 2.*失败/);
   await f.run('openRunArchive()');
-  assert.equal(f.calls.at(-1).body.path,'history/2');
+  assert.equal(f.calls.at(-1).body.sid,2);
+  assert.equal(f.calls.at(-1).body.kind,'archive');
 });
 
 test('切换项目后迟到的运行状态不能恢复旧项目控制台',async()=>{
@@ -318,4 +321,40 @@ test('历史中恰好选中本实例活动会话时也恢复活动跟踪',()=>{
   assert.ok(f.state.pollTimer);
   assert.equal(f.state.historyPollTimer,null);
   assert.equal(f.state.consoleHistorical,false);
+});
+
+
+test('室内结果按指标显示占比，旧建筑文件与缺少指标单独显示',()=>{
+  const f=fixture(); f.context.report={associated:true,context:{func:'predindoor'},business:{metrics:[
+    {metric:'RSRP',region:0,layer:2,valid:3,invalid:1,ratio:.75,status:'current',path:'RSRP_2.dem'},
+    {metric:'DLRSSINR',region:0,layer:2,status:'missing',path:'DLRSSINR_2.dem'}],building:{status:'old',path:'out/building.txt'}}};
+  f.run('showBusinessCard(report)');
+  assert.match(f.element('result-card-body').textContent,/RSRP.*75/);
+  assert.match(f.element('result-card-body').textContent,/DLRSSINR.*无法计算/);
+  assert.match(f.element('result-card-body').textContent,/building.txt.*原有文件/);
+});
+
+test('重跑先比较，再确认，使用当前配置且不更改历史选择',async()=>{
+  const f=fixture();Object.assign(f.state.job,{func:'predindoor',taskId:'2'});
+  f.state.historySelection=8; f.state.resultSid=8;
+  f.context.post=async(endpoint,body)=>{f.calls.push({endpoint,body});return {ok:true,rerun_id:'preview',archive_available:false,changes:[{field:'PRESET',old:'release',current:'debug'}],parameters:[]}};
+  f.context.taskIdentityDirty=()=>false;f.context.guardCsvChanges=()=>true;
+  f.context.confirm=()=>false;f.context.doRun=async body=>{f.context.rerunBody=body};
+  await f.run('compareHistoryRun(8)');
+  assert.match(f.element('history-comparison-text').textContent,/未找到.*归档/);
+  assert.match(f.element('history-comparison-text').textContent,/PRESET.*release.*debug/);
+  await f.run('rerunHistory()');assert.equal(f.context.rerunBody,undefined);
+  f.context.confirm=()=>true;await f.run('rerunHistory()');
+  assert.equal(f.context.rerunBody.history_sid,8);assert.equal(f.context.rerunBody.rerun_id,'preview');
+  assert.equal(f.state.job.schema,'current.xml');
+});
+
+
+test('室外、通感和校正卡保留不同业务状态',()=>{
+  const f=fixture();
+  const show=(func,business)=>{f.context.report={associated:true,context:{func},business};f.run('showBusinessCard(report)');return f.element('result-card-body').textContent;};
+  assert.match(show('pred',{metrics:[{region:1,layer:2,metric:'BESTSERVER',path:'BESTSERVER1.dem',status:'all_invalid',valid:0,invalid:10}]}),/区域 1.*图层 2.*无有效栅格.*0 \/ 10/);
+  const mixed=show('commsensing',{metrics:[{family:'communication',metric:'RSRP',status:'missing'},{family:'sensing',metric:'ECHORP',status:'current'}]});
+  assert.match(mixed,/通信指标：[\s\S]*RSRP：缺失[\s\S]*感知指标：[\s\S]*ECHORP：本次产物/);
+  assert.match(show('cali',{model_kinds:{scenes:{status:'failed',reason:'数据不足'}},model_changes:[{name:'model',id:1,field:'K0',old:1,current:4}]}),/场景模型：失败.*数据不足[\s\S]*model.*K0：1 → 4/);
 });

@@ -6,7 +6,7 @@ function fixture() {
     classList:{add(){},remove(){}}, querySelector(){return this.table}, querySelectorAll(){return []}};
   const posts = [], messages = [];
   const c = vm.createContext({S:{job:{schema:'a.xml'},runtime:{busy:false},paramsData:{revision:'xml-1',values:{}}},
-    $:el, post:(name,body)=>new Promise(resolve=>posts.push({name,body,resolve})), get:async()=>({}),
+    $:el, confirm:()=>true, post:(name,body)=>new Promise(resolve=>posts.push({name,body,resolve})), get:async()=>({}),
     toast:(...args)=>messages.push(args), refreshWorkflow(){},workflowContentChanged(){},focusStage(){},esc:String});
   vm.runInContext(fs.readFileSync('platform/frontend/editors.js','utf8'),c);
   return {c,el,posts,messages,run:s=>vm.runInContext(s,c)};
@@ -37,14 +37,12 @@ for(const headers of [[],[['Cell ID']],[['编号'],['Cell ID']]]) {
   test(`CSV save includes all records with ${headers.length} header rows`,async()=>{
     const f=fixture(); f.c.grid={path:'a.csv',header_rows:headers,header_lines:headers.length,rows:[['first'],['second']],
       editable:true,revision:'csv-1',format_revision:'format-1'};
-    f.run('csvData=grid;markCsvDirty()');
-    const trs=[...headers,["first"],["second"]].map(row=>({children:row.map(textContent=>({textContent}))}));
-    f.el('csv-wrap').table={querySelectorAll:()=>trs};
+    f.run("csvData=grid;recordCsvEdit(0,0,'edited')");
     const p=f.run('saveCsv()'); assert.equal(f.posts[0].body.revision,'csv-1');
     assert.equal(f.posts[0].body.format_revision,'format-1');
-    assert.deepEqual(JSON.parse(JSON.stringify(f.posts[0].body.rows)),[['first'],['second']]);
+    assert.deepEqual(JSON.parse(JSON.stringify(f.posts[0].body.rows)),[['edited'],['second']]);
     assert.deepEqual(JSON.parse(JSON.stringify(f.posts[0].body.header_rows)),headers);
-    f.run('markCsvDirty()'); f.posts[0].resolve({ok:true,revision:'csv-2'}); await p;
+    f.run("recordCsvEdit(0,0,'new draft')"); f.posts[0].resolve({ok:true,revision:'csv-2'}); await p;
     assert.equal(f.c.S.csvDirty,true); assert.equal(f.run('csvData.revision'),'csv-2');
   });
 }
@@ -69,7 +67,8 @@ test('radius sends all dependency versions and advances only the CSV version', a
 });
 test('default restore includes revision and preserves an input typed during saving', async()=>{
   const f=fixture(), input=parameter(f,'Alpha','draft'), button=f.el('restore');
-  button.dataset={defaultTag:'Alpha'}; f.c.button=button;
+  button.dataset={defaultTag:'Alpha'}; f.c.button=button; f.c.confirm=()=>true;
+  f.c.S.paramsData.thirdpart_defaults={Alpha:{available:true,value:'2',source:'sample.xml'}};
   const pending=f.run('restoreParameterDefault(button,S.job)');
   assert.equal(f.posts[0].body.revision,'xml-1');
   f.run('markParamDirty(Alpha)');

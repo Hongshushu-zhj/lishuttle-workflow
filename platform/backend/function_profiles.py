@@ -1,10 +1,9 @@
 """Reviewed service dependency scopes, not guesses based on parameter labels.
 
-Evidence and SHA256 baselines are recorded in function_profile_sources.json.
-These rules describe the reviewed local engine; differing source versions are
-reported explicitly. They never change a RuntimeSchema or run an engine.
+The reviewed source paths are recorded in function_profile_sources.json.
+These rules are a reference for the selected project. They never change a
+RuntimeSchema or run an engine.
 """
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -162,21 +161,11 @@ def function_profile(func, values):
 
 
 def source_review(func, project_dir):
-    """Check the chosen project's source; never claim a different fork was reviewed."""
+    """Report source availability without asserting that the local version was reviewed."""
     if func not in FUNCTIONS:
         return dict(status='unreviewed', files=[])
-    baseline = json.loads(Path(__file__).with_name('function_profile_sources.json').read_text(encoding='utf-8'))
-    files = baseline['functions'][func]
-    missing, changed = [], []
-    for relative in files:
-        path = Path(project_dir) / relative
-        try:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            missing.append(relative)
-            continue
-        if digest not in baseline['sha256'][relative]:
-            changed.append(relative)
-    status = 'changed' if changed else 'missing' if missing else 'matched'
-    return dict(status=status, files=files, missing=missing, changed=changed,
-                reference=baseline['reference'])
+    reference = json.loads(Path(__file__).with_name('function_profile_sources.json').read_text(encoding='utf-8'))
+    files = reference['functions'][func]
+    missing = [relative for relative in files if not (Path(project_dir) / relative).is_file()]
+    return dict(status='missing' if missing else 'available', files=files, missing=missing,
+                reference=reference['reference'])

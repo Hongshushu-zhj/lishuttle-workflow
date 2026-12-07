@@ -107,7 +107,7 @@ python .\scripts\project_config.py --set-machine "VS_ROOT=" --set-machine "CMAKE
 
 仅在需要兼容旧入口时，才从 `env/local-win.env.example` 复制 `env/local-win.env` 作为首次导入来源；新安装推荐自动配置，无需复制模板。首次导入前若 env 已存在，不要重新复制覆盖；文件使用 UTF-8、`KEY="VALUE"` 和正斜杠路径。
 
-一次网页请求固定配置；渲染和工具子进程使用 `env/snapshots/` 中按内容摘要保存的快照。本地 `doctor/build/stage/run` 入口通过 `scripts/load_local_env.bat` 在开始时固定快照，后续网页切项目不会改变已启动命令的配置。旧页面修订号不符会被拒绝，需刷新。独立的 `server` target 未纳入此次适配。
+一次网页请求固定配置；渲染和工具子进程使用 `env/snapshots/` 中独立保存的配置快照。已有项目档案保留原有编号和任务目录。本地 `doctor/build/stage/run` 入口通过 `scripts/load_local_env.bat` 在开始时固定快照，后续网页切项目不会改变已启动命令的配置。旧页面修订号不符会被拒绝，需刷新。独立的 `server` target 未纳入此次适配。
 
 直接使用 Python 时可明确选择已登记项目，不改变网页当前选择：
 

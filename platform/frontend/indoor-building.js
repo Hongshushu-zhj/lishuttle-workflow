@@ -71,6 +71,10 @@ async function enableIndoorBuildingExport() {
     if (info.error || info.ok === false) throw Error(info.message || info.error || '开启失败');
     if (typeof invalidateParameterReads === 'function') invalidateParameterReads();
     renderIndoorBuildingExport({function:'predindoor',indoor_building_export:info});
+    if (info.build_status && S.buildWorkflow) {
+      Object.assign(S.buildWorkflow, info.build_status);
+      renderBuildControls();
+    }
     if (typeof workflowContentChanged === 'function') workflowContentChanged('室内建筑导出源码已修改，请重新编译后检查');
     toast('已开启 building.txt 源码导出；请前往“程序准备”重新编译所选配置。');
   } catch (error) {

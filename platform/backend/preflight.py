@@ -3,9 +3,8 @@
 Paths in XML are interpreted from Bin, exactly like the launched process. This
 module deliberately does not stage files, create output folders or repair XML.
 """
-import csv
 import codecs
-import hashlib
+import csv
 import io
 import math
 import os
@@ -18,6 +17,7 @@ import xml.etree.ElementTree as ET
 
 from engineering import engineering_kind, normalized
 from engineering_format import cell_layout, header_line_count, INDOOR_COLUMNS, ALIASES as _COLUMN_LABELS
+from run_files import read_stable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from indoor_maps import indoor_map_entries, engine_indoor_map_entries  # noqa: E402
@@ -89,7 +89,7 @@ def _engineering(path, expected, issue, bin_dir=None):
     if not path or not Path(path).is_file():
         issue('error', 'ENGINEERING_MISSING', '工参 CSV 不存在', 'EngineeringFilePath', path)
         return info
-    layout = cell_layout(bin_dir or Path(path).parent) if expected == 'outdoor' else None
+    layout = cell_layout(bin_dir or Path(path).parent, byte_version=True) if expected == 'outdoor' else None
     info['kind'] = engineering_kind(path)
     if not info['kind'] and layout and layout['explicit'] and layout['header_lines'] == 0:
         # A trusted zero-header format is the only source of layout evidence
@@ -634,7 +634,7 @@ def _calibration(params, issue):
         issue('warning', 'CALIBRATION_DISABLED', 'LOS 与 NLOS 校正均关闭，可能没有模型更新', 'IsLosCalibrated', '')
 
 
-def check_run(env, schema_path, func, task_id):
+def check_run(env, schema_path, func, task_id, *, editor=False):
     """Return a JSON-safe report; never write or launch any process."""
     issues = []
 
@@ -644,9 +644,16 @@ def check_run(env, schema_path, func, task_id):
     project = _path(env.get('PROJECT_DIR', ''), os.getcwd())
     bin_dir = _path(env.get('BIN_DIR') or env.get('EXE_DIR') or os.path.join(env.get('BUILD_SUBDIR', ''), 'Bin'), project or os.getcwd())
     exe = _path(env.get('EXE_NAME', 'lishuttle.exe'), bin_dir)
+    from cmake_model import inspect_build
+    build = inspect_build(env)
+    if build['model_available']:
+        if build['built']:
+            exe = build['exe_path']
+        else:
+            issue('error', 'CMAKE_TARGET_UNAVAILABLE', build['reason'], 'EXE_NAME', build['exe_path'])
     schema_path = _path(schema_path, bin_dir)
     context = dict(project=project, bin_dir=bin_dir, exe=exe, schema_path=schema_path,
-        schema_name='', schema_digest='', schema_text='', func=str(func), task_id=str(task_id), task_name='',
+        schema_name='', schema_bom=False, schema_text='', func=str(func), task_id=str(task_id), task_name='',
         out_dir='', pred_dir='', dt_dir='', models_dir='', params={}, mode=dict(requested=None,
         parsed='', effective='', applies=False, max_height=None, floor_height=None, layer_count=None),
         regions=[], indoor_floors=[])
@@ -657,8 +664,9 @@ def check_run(env, schema_path, func, task_id):
     if os.path.normcase(os.path.realpath(Path(exe).parent)) != os.path.normcase(os.path.realpath(bin_dir)):
         issue('error', 'EXE_LOCATION_MISMATCH', '程序必须位于当前 Bin；引擎按实际程序目录读取运行 XML 和资源，请修正 EXE_NAME/BUILD_SUBDIR', 'EXE_NAME', exe)
     try:
-        raw = Path(schema_path).read_bytes()
-        context['schema_digest'] = hashlib.sha256(raw).hexdigest()
+        with read_stable(schema_path) as (stream, _):
+            raw = stream.read()
+        context['schema_bom'] = raw.startswith(codecs.BOM_UTF8)
         context['schema_text'] = raw.decode('utf-8-sig')
         root = ET.fromstring(raw)
         if root.tag != 'RuntimeSchema':

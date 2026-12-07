@@ -28,14 +28,21 @@ class RunPersistenceTests(unittest.TestCase):
         runner = self.runner()
         product = self.root / 'result.txt'
         product.write_text('first', encoding='utf-8')
-        import hashlib
+        from result_validation import RunSnapshot
+        captured = RunSnapshot()
+        self.addCleanup(captured.close)
+        storage = Path(captured.storage.name)
         result = {'verdict': 'success', 'files': [{'path': str(product), 'rel': product.name}],
-                  'artifacts': {'checked': [{'path': str(product), 'size': 5,
-                    'sha256': hashlib.sha256(b'first').hexdigest()}]}}
+                  'artifacts': {'checked': [{'path': str(product), 'size': 5}]}}
+        def finalize(*args, **kwargs):
+            captured.capture(product, captured.validated)
+            return result
+
         sid = runner.start([sys.executable, '-u', '-c', 'print("one");print("two");print("three")'],
                            str(self.root), 'fixture', context={'project': str(self.root), 'func': 'pred'},
-                           finalize=lambda *a, **k: result)
+                           baseline=captured, finalize=finalize)
         self.done(runner, sid)
+        self.assertFalse(storage.exists())
         restarted = self.runner()
         page = restarted.output(sid, 1, limit=1)
         self.assertEqual(page['lines'], ['two'])
@@ -100,12 +107,10 @@ class RunPersistenceTests(unittest.TestCase):
         runner = self.runner()
         schema = self.root / 'task.xml'
         schema.write_bytes(b'<new-input/>')
-        import hashlib
-        digest = hashlib.sha256(b'<checked-input/>').hexdigest()
         with patch.object(core, 'ManagedProcess') as process:
             with self.assertRaisesRegex(OSError, '快照'):
                 runner.start(['unused'], str(self.root), 'fixture',
-                             context={'schema_path': str(schema), 'schema_digest': digest})
+                             context={'schema_path': str(schema), 'schema_text': '<checked-input/>'})
         process.assert_not_called()
         self.assertEqual(runner.history.list()[0]['result']['verdict'], 'failed')
 
@@ -139,7 +144,7 @@ class RunPersistenceTests(unittest.TestCase):
 
     def test_failed_log_persistence_never_reports_success(self):
         runner = self.runner()
-        with patch.object(runner.history, 'append', side_effect=OSError('disk full')):
+        with patch.object(runner.history, 'append_lines', side_effect=OSError('disk full')):
             sid = runner.start([sys.executable, '-u', '-c', 'print("line")'], str(self.root), 'fixture')
             self.done(runner, sid)
         output = runner.output(sid, 0)
