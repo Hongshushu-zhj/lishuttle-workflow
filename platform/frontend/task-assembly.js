@@ -347,6 +347,7 @@ function renderFuncRadios(current) {
     return `<label title="${desc}"><input type="radio" name="func" value="${f}" ${f === current ? "checked" : ""}>${f}${zh ? ` <span class="fzh">${zh}</span>` : ""}</label>`;
   }).join("");
   showFuncHint(current);
+  if (typeof Workbench !== 'undefined') Workbench.syncExecutionControls?.();
   document.querySelectorAll('#func-radios input').forEach(r => r.onchange = () => {
     if (S.inputTransition || !guardCsvChanges() || S.xmlDirty || S.runtime?.busy) { renderFuncRadios(S.func); return; }
     S.func = r.value;
@@ -361,7 +362,8 @@ function showFuncHint(f) {
   if (typeof renderIndoorBuildingExport === 'function') renderIndoorBuildingExport(S.paramsData);
   const srv = (S.functionInfo || {})[f];
   const info = srv ? { zh: srv.label, desc: srv.desc } : FUNC_INFO[f];
-  if (info) $("hint").textContent = `-f ${f} ${info.zh}：${info.desc}`;
+  const target = $("func-desc");
+  if (info && target) target.textContent = `-f ${f} ${info.zh}：${info.desc}`;
 }
 
 /* ---------------- 渲染与参数 ---------------- */
@@ -500,7 +502,7 @@ async function submitRender(body, previewRecord = null) {
   if (r.vs_launch_warning) toast(r.vs_launch_warning, false);
   if (r.selection_warning) toast(`配置已生成；选择记忆提示：${r.selection_warning}`, false);
   updateNote();
-  switchTab(document.querySelector('[data-tab="params"]'));
+  switchTab(document.querySelector?.('[data-tab="params"]') || 'params');
   loadParams();
   return {status:"applied"};
 }
@@ -522,7 +524,9 @@ function taskIdentityChanged() {
     $('task-name-note').textContent = `XML 根任务名：${S.job.name}；文件：${S.job.schema}。修改功能或任务 ID 只改变执行选择，需重新预检。`;
     $('run-info').textContent = `已加载 ${S.job.schema} · name=${S.job.name} · -f ${S.job.func} -t ${S.job.taskId}` +
       (S.job.outDir ? ` · 实际输出：${S.job.outDir}` : '');
-    resetCleanupPreview(); return;
+    resetCleanupPreview();
+    if (typeof Workbench !== 'undefined') Workbench.syncExecutionControls?.();
+    return;
   }
   const dirty = taskIdentityDirty();
   $('task-name-note').textContent = dirty
@@ -532,6 +536,7 @@ function taskIdentityChanged() {
   else if (S.job) $('run-info').textContent = `${S.job.schema} · -f ${S.job.func} -t ${S.job.taskId}` +
     (S.job.outDir ? ` · 实际输出：${S.job.outDir}` : '');
   resetCleanupPreview();
+  if (typeof Workbench !== 'undefined') Workbench.syncExecutionControls?.();
 }
 
 let cleanupRevision = 0;

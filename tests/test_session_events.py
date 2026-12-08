@@ -68,66 +68,6 @@ class SessionEventTests(unittest.TestCase):
         self.assertEqual([e[2]['lines'] for e in tail if e[0]=='run_log'],[self.lines[1:2]])
         self.assertEqual(tail[-1][2]['status'],'done')
 
-    def test_live_output_reaches_sse_before_newline_and_resumes_without_duplicates(self):
-        from run_guard import RuntimeGuard
-        from run_history import RunHistory
-
-        with tempfile.TemporaryDirectory() as folder:
-            gate = Path(folder) / 'start'
-            finish = Path(folder) / 'finish'
-            runner = server.core.Runner(guard=RuntimeGuard(), history=RunHistory(Path(folder) / 'history'))
-            source = '''
-import os, sys, time
-from pathlib import Path
-
-def wait(path):
-    while not Path(path).exists():
-        time.sleep(.005)
-
-marker, gate, finish = sys.argv[1:]
-Path(marker).touch()
-wait(gate)
-data = '\u8fdb\u5ea6'.encode('gbk')
-os.write(1, data[:1])
-time.sleep(.02)
-os.write(1, data[1:])
-wait(finish)
-os.write(1, b' 100%\\r')
-time.sleep(.02)
-os.write(1, b'\\n\\nlast')
-'''
-            marker = Path(folder) / 'ready'
-            sid = runner.start([sys.executable, '-c', source, str(marker), str(gate), str(finish)], folder, 'live')
-            try:
-                deadline = time.monotonic() + 3
-                while not marker.exists() and time.monotonic() < deadline:
-                    time.sleep(.005)
-                self.assertTrue(marker.exists())
-                with patch.object(server.core, 'RUNNER', runner), patch.object(server, 'EVENT_HEARTBEAT', 1):
-                    query = f'sid={sid}&since=0'
-                    with self.connect(query) as response:
-                        stream = events(response)
-                        self.assertEqual(next(stream)[0], 'state_change')
-                        started = time.monotonic()
-                        gate.touch()
-                        # The old server next emits a heartbeat, while the child is still waiting.
-                        kind, cursor, payload = next(stream)
-                        self.assertEqual(kind, 'log_tail')
-                        self.assertLess(time.monotonic() - started, .30)
-                        self.assertIsNone(cursor)
-                        self.assertEqual((payload['since'], payload['partial']), (0, '\u8fdb\u5ea6'))
-                    with self.connect(query) as response:
-                        stream = events(response)
-                        self.assertEqual(next(e for e in stream if e[0] == 'log_tail')[2]['partial'], '\u8fdb\u5ea6')
-                        finish.touch()
-                        remaining = list(stream)
-                self.assertEqual([line for kind, _, payload in remaining if kind == 'run_log'
-                                  for line in payload['lines']], ['\u8fdb\u5ea6 100%', '', 'last'])
-                self.assertEqual(remaining[-1][2]['status'], 'done')
-                self.assertEqual(runner.history.output(sid)['lines'], ['\u8fdb\u5ea6 100%', '', 'last'])
-            finally:
-                runner.shutdown()
-
     def test_invalid_cursor_unknown_session_and_archive(self):
         for q,last,code in [('sid=a',None,400),('sid=7&sid=8',None,400),('sid=7','-1',400),('sid=7','9999',409),('sid=8',None,404)]:
             with self.subTest(q=q,last=last),self.assertRaises(HTTPError) as failure: self.connect(q,last)

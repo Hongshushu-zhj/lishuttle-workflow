@@ -98,6 +98,7 @@ function renderParams(r) {
   area.querySelectorAll("input[data-tag],select[data-tag]").forEach(el => {
     el.addEventListener("input", () => markParamDirty(el));
     el.addEventListener("change", () => {
+      if (typeof el.getClientRects === 'function' && !el.getClientRects().length) return;
       if (typeof Workbench === "undefined" || !Workbench.isMoving()) return saveParameter(el, job);
     });
   });
@@ -286,7 +287,8 @@ function markCsvDirty(dirty = true) {
 }
 function guardCsvChanges() {
   if (!S.csvDirty) return true;
-  focusStage('inputs');
+  focusStage('workspace');
+  if (typeof Workbench !== 'undefined') Workbench.selectEditorTab?.('csv');
   const editor = $('csv-editor') || $('csv-wrap');
   if (editor) editor.open = true;
   if (editor?.focus) editor.focus();

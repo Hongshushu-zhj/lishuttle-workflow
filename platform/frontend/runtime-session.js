@@ -26,7 +26,7 @@ async function doRun(rerun = null) {
     rememberRunContext(r.sid, r.context);
     if (r.runtime) applyRuntimeState(r.runtime);
     attachConsole(r.sid, `运行 ${request.schema}：`);
-    switchTab(document.querySelector('[data-tab="run"]'));
+    switchTab(document.querySelector?.('[data-tab="run"]') || 'run');
   } catch (error) {
     toast(`运行请求失败：${error.message}`, false);
   } finally {
@@ -158,14 +158,24 @@ async function locatePreflightIssue(issue, job) {
   if (job !== S.job) return;
   const field = issue.field;
   const controls = {PROJECT_DIR:'project',EXE_NAME:'config-EXE_NAME',schema:'runtime-config-select',
-    schema_path:'runtime-config-select','RuntimeSchema@name':'job-name',task_id:'task-id'};
-  let control = field === 'func' ? document.querySelector('input[name="func"]:checked') : controls[field] && $(controls[field]);
+    schema_path:'runtime-config-select','RuntimeSchema@name':'job-name',
+    task_id:(typeof Workbench !== 'undefined' && Workbench.currentStage?.() === 'workspace') ? 'desk-task-id' : 'task-id'};
+  let control = field === 'func'
+    ? ((typeof Workbench !== 'undefined' && Workbench.currentStage?.() === 'workspace') ? $('desk-func-select') : document.querySelector?.('input[name="func"]:checked'))
+    : controls[field] && $(controls[field]);
   if (field === 'EXE_NAME') {
     focusSetupIssue({section:'project',target:'config-EXE_NAME',key:field,message:issue.message});
     return;
   }
+  if (field === 'schema' || field === 'schema_path') {
+    focusStage('assembly');
+  } else if (field === 'RuntimeSchema@name') {
+    focusStage('assembly');
+    if (typeof setRuntimeConfigMode === 'function' && S.job?.mode !== 'existing') setRuntimeConfigMode('new');
+  }
   if (!control) {
-    focusStage('check');
+    focusStage('workspace');
+    if (typeof Workbench !== 'undefined') Workbench.selectEditorTab?.('params');
     if (S.paramsForJob !== job) await loadParams();
     if (S.job !== job || S.xmlDirty || S.csvDirty) return;
     const fields = S.paramsData?.groups?.flatMap(group=>group.rows.map(row=>row.name)) || [];
@@ -177,17 +187,23 @@ async function locatePreflightIssue(issue, job) {
     }
     if (!control) {
       const pathInput = [...$('local-path-fields').querySelectorAll('[data-local-path-tag]')].find(el=>el.dataset.localPathTag === field);
-      if (pathInput && !$('existing-schema-options').classList.contains('hidden')) control=pathInput;
+      if (pathInput && !$('existing-schema-options').classList.contains('hidden')) {
+        focusStage('assembly');
+        control=pathInput;
+      }
     }
     if (!control) {
+      focusStage('assembly');
       control = $('runtime-config-select');
       toast(`${field || '输入'} 需在运行 XML 或其引用文件中检查：${issue.path || job?.schema || ''}`,false);
     }
   }
-  const stage = control?.closest('.workflow-stage');
+  const panel = control?.closest?.('[data-panel]');
+  if (panel?.dataset?.panel) focusStage(panel.dataset.panel);
+  const stage = control?.closest?.('.workflow-stage');
   if (stage) focusStage(stage.dataset.stage);
   for (let parent=control?.parentElement; parent; parent=parent.parentElement) if (parent.tagName==='DETAILS') parent.open=true;
-  control?.scrollIntoView({block:'center'}); control?.focus();
+  control?.scrollIntoView?.({block:'center'}); control?.focus?.();
 }
 function showPreflight(report) {
   const mode = report.context?.mode, issues = report.issues || [], box = $('preflight-report');
@@ -222,10 +238,14 @@ function applyRuntimeState(state, restore = false) {
   S.runtimeSerial = (S.runtimeSerial || 0) + 1;
   const effectiveBusy = !!state.busy || !!S.inputTransition;
   const phases = {building:'编译中',checking:'运行前检查中',preparing:'准备中',running:'运行中',cancelling:'取消中',finalizing:'验证结果中'};
-  $('runtime-status').textContent = state.busy
-    ? `${state.external ? '其他平台实例正在操作；' : ''}${state.func || state.label || '任务'}：${phases[state.phase] || state.phase}；相关输入已锁定` : '平台空闲';
+  const statusEl = $('runtime-status');
+  if (statusEl) {
+    statusEl.textContent = state.busy
+      ? `${state.external ? '其他平台实例正在操作；' : ''}${state.func || state.label || '任务'}：${phases[state.phase] || state.phase}；相关输入已锁定` : '平台空闲';
+    statusEl.classList?.toggle?.('is-busy', !!state.busy);
+  }
   const controls = [...document.querySelectorAll('[data-runtime-write]'),
-    ...document.querySelectorAll('#params-area textarea, #stage-inputs textarea, #stage-assembly textarea, #params-area input, #params-area select, #params-area button, #stage-inputs input, #stage-inputs select, #stage-assembly input, #stage-build select, #btn-use-executable, #project-config-form input, #project-config-form select, #machine-config-form input')];
+    ...document.querySelectorAll('#params-area textarea, #panel-setup select, #panel-assembly textarea, #panel-assembly input, #panel-assembly select, #panel-workspace textarea, #panel-workspace input, #panel-workspace select, #params-area input, #params-area select, #params-area button, #stage-inputs textarea, #stage-assembly textarea, #stage-inputs input, #stage-inputs select, #stage-assembly input, #stage-build select, #btn-use-executable, #project-config-form input, #project-config-form select, #machine-config-form input')];
   controls.forEach(node => {
     if (node === $('btn-apply-schema') || node === $('btn-cleanup-apply') || (S.workflow && ['btn-run','btn-build','btn-render','btn-preflight','btn-use-executable'].some(id=>node === $(id)))) { runtimeDisabled.delete(node); return; }
     if (node.dataset?.defaultTag) {
@@ -338,6 +358,7 @@ function showOutcome(id, report) {
   (report.issues || []).forEach(issue => text.push(`${issue.severity === 'error' ? '问题' : '提示'}：${issue.message}` + (issue.path ? `\n  ${issue.path}` : '')));
   if (report.internal_error) text.push(report.internal_error);
   $(id).textContent = text.join('\n');
+  if (id === 'run-outcome' && typeof Workbench !== 'undefined') Workbench.setLastOutcome?.(report);
 }
 
 function calibrationLines(business, labels) {
@@ -468,9 +489,9 @@ function attachConsole(sid, title, onDone = null, {historical = false} = {}) {
       liveLine.textContent = partial || '';
       if (partial) con.append(liveLine);
     }
-    if ((outputLines.length || partial) && document.body?.dataset.view !== 'workbench') con.scrollTop = con.scrollHeight;
-    if (typeof Workbench !== 'undefined' && (r.logChannel || r.context))
-      Workbench.receive(sid,r.logChannel || (r.context.operation === 'build' ? 'build':'run'),outputLines,cursor,r.diagnostics,partial);
+    if (outputLines.length || partial) con.scrollTop = con.scrollHeight;
+    if (typeof Workbench !== 'undefined')
+      Workbench.receive(sid,r.logChannel || (r.context?.operation === 'build' ? 'build':'run'),outputLines,cursor,r.diagnostics,partial);
     S.since = next;
     if (['done','interrupted'].includes(r.status) && !r.has_more) {
       closeTransport();
@@ -700,6 +721,7 @@ async function loadRunHistory(offset = S.historyState?.offset || 0) {
     $('run-history-page').textContent = state.total ? `${offset + 1}–${Math.min(offset + state.limit, state.total)} / ${state.total} 条` : '0 条';
     $('btn-history-prev').disabled = offset === 0;
     $('btn-history-next').disabled = offset + state.limit >= state.total;
+    if (typeof Workbench !== 'undefined') Workbench.renderQuickLists?.();
   } catch (error) {
     if (!current()) return;
     $('run-history-status').textContent = `最近运行读取失败：${error.message}；可点击刷新重试。`;

@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const html = fs.readFileSync(path.join(__dirname, '../platform/frontend/index.html'), 'utf8');
-// Small structural HTML walk: containment matters, not whitespace or exact copy.
+
+// Structural HTML walk: unique IDs, unified 4-stage pipeline panels, and coherent action placement.
 const nodes = [], stack = [];
 for (const match of html.matchAll(/<\/?([a-z][\w-]*)\b([^>]*)>/gi)) {
   const [tag, name, attrs] = match;
@@ -13,35 +14,58 @@ for (const match of html.matchAll(/<\/?([a-z][\w-]*)\b([^>]*)>/gi)) {
 }
 const ids = nodes.filter(n => n.id).map(n => n.id);
 assert.equal(ids.length, new Set(ids).size, 'Every control ID must be unique');
+
 const get = id => { const n = nodes.find(n => n.id === id); assert.ok(n, `Missing ${id}`); return n; };
 const inside = (id, parent) => assert.ok(get(id).parents.includes(get(parent)), `${id} belongs in ${parent}`);
-const stages = nodes.filter(n => /\bclass="[^"]*\bworkflow-stage\b/.test(n.attrs));
-assert.deepEqual(stages.map(n => n.id), ['stage-project','stage-build','stage-inputs','stage-assembly','stage-check','stage-run']);
-for (const stage of stages) { assert.equal(stage.name, 'details'); assert.ok(nodes.some(n => n.name === 'summary' && n.parents.at(-1) === stage), `${stage.id} has a native summary`); }
-get('workflow-nav');
-for (const id of ['project','env-note','current-project-path','btn-project-add','btn-project-config']) inside(id, 'stage-project');
-assert.ok(!get('project').parents.some(n => n.name === 'header'), 'Project selection stays beside project settings');
-for (const stage of stages) {
-  const summary = nodes.find(n => n.name === 'summary' && n.parents.at(-1) === stage);
-  const toggle = nodes.find(n => /\bclass="stage-toggle"/.test(n.attrs) && n.parents.at(-1) === summary);
-  assert.ok(toggle, `${stage.id} has a visible expand/collapse control in its native summary`);
-  for (const state of ['expand', 'collapse']) {
-    assert.ok(nodes.some(n => new RegExp(`\\bclass="stage-toggle-${state}"`).test(n.attrs) && n.parents.includes(toggle)), `${stage.id} labels ${state}`);
-  }
-  assert.ok(!nodes.some(n => n.name === 'button' && n.parents.includes(summary)), 'Keep one native keyboard toggle without nested buttons');
+
+const panels = nodes.filter(n => /\bclass="[^"]*\bpipeline-panel\b/.test(n.attrs));
+assert.deepEqual(panels.map(n => n.id), ['panel-setup', 'panel-assembly', 'panel-workspace', 'panel-results']);
+
+// Unified workbench has no conflicting wizard/workbench view toggle.
+assert.equal(nodes.some(n => n.id === 'view-wizard' || n.id === 'view-workbench'), false, 'Dual-mode toggle removed');
+
+// Global header controls
+for (const id of ['project', 'btn-project-add', 'btn-project-config', 'btn-machine-config', 'btn-show-operation', 'runtime-status']) {
+  inside(id, 'app-header');
 }
+
+// Sticky pipeline navigation and core execution controls
+inside('workflow-nav', 'pipeline-bar');
+for (const id of ['btn-preflight', 'btn-run', 'btn-build-run', 'btn-stop']) inside(id, 'pipeline-actions');
+inside('pipeline-actions', 'pipeline-bar');
+
+// Stage 01: Setup & Build
 assert.match(html, /id="build-help"[^>]*>[\s\S]*?增量编译/);
-for (const id of ['build-mode','build-preset','btn-build','btn-doctor','btn-use-executable']) inside(id, 'stage-build');
-for (const id of ['city-list','task-list','map-root','gongcan-root','job-name','task-id','func-radios','engineering-path','schema-source','csv-editor']) inside(id, 'stage-inputs');
-for (const id of ['schema-preview','btn-apply-schema','assembly-summary','schema-apply-status']) inside(id, 'stage-assembly');
-for (const id of ['params-area','btn-preflight','preflight-report']) inside(id, 'stage-check');
-for (const id of ['btn-run','result-files']) inside(id, 'stage-run');
-for (const id of ['run-console','btn-stop','btn-export-log']) { inside(id, 'operation-panel'); assert.ok(!get(id).parents.some(n => stages.includes(n)), `${id} remains accessible outside stages`); }
+for (const id of ['current-project-path', 'env-note', 'project-config-form', 'build-mode', 'build-preset', 'btn-build', 'btn-doctor', 'btn-use-executable']) {
+  inside(id, 'panel-setup');
+}
+
+// Stage 02: Task & Assembly
+for (const id of ['runtime-config-mode', 'runtime-config-select', 'existing-func-select', 'existing-task-id',
+  'city-list', 'task-list', 'map-root', 'gongcan-root', 'job-name', 'task-id', 'func-radios',
+  'engineering-path', 'schema-source', 'schema-preview', 'btn-apply-schema', 'assembly-summary', 'schema-apply-status',
+  'cleanup-options']) {
+  inside(id, 'panel-assembly');
+}
+
+// Stage 03: Unified Workbench (Resources + Parameter/CSV Tabs + Preflight)
+for (const id of ['desk-resources', 'desk-editor', 'desk-review', 'desk-func-select', 'desk-task-id',
+  'desk-xml-quicklist', 'desk-history-quicklist', 'tab-btn-params', 'tab-btn-csv',
+  'tab-params', 'params-area', 'csv-editor', 'csv-wrap', 'preflight-report']) {
+  inside(id, 'panel-workspace');
+}
+
+// Stage 04: Execution Outcomes, Results & History
+for (const id of ['tab-run', 'run-outcome', 'tab-results', 'result-files', 'result-card', 'history-resources', 'run-history-list']) {
+  inside(id, 'panel-results');
+}
+
+// Shared collapsible operation drawer remains outside stage panels
+for (const id of ['run-console', 'channel-console', 'log-channel', 'log-filter', 'log-keyword', 'btn-export-log', 'compiler-diagnostics']) {
+  inside(id, 'operation-panel');
+  assert.ok(!get(id).parents.some(n => panels.includes(n)), `${id} remains accessible outside stage panels`);
+}
+
 assert.match(get('schema-apply-status').attrs, /role="status"/);
 assert.match(html, /<script src="app.js"><\/script>/);
-console.log('workflow layout: six ordered stages, unique controls, shared operation panel passed');
-
-inside('view-wizard','context-bar'); inside('view-workbench','context-bar');
-for (const id of ['desk-resources','desk-editor','desk-review']) inside(id,'workbench');
-inside('desk-project','context-bar'); inside('log-channel','operation-panel'); inside('log-filter','operation-panel');
-inside('log-keyword','operation-panel'); inside('channel-console','operation-panel');
+console.log('workflow layout: unified 4-stage pipeline, unique controls, workbench tabs and shared operation drawer passed');

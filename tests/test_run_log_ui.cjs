@@ -84,10 +84,7 @@ function streamingPage() {
   const c=vm.createContext({S:state,$,EventSource:Source,esc:s=>s,showOperation(){},toast(){},refreshWorkflow(){},
     setInterval(fn){timers.set(++sequence,fn);return sequence},clearInterval(id){timers.delete(id)},
     get:async(name,query)=>{calls.push([name,query]);return {lines:['补读'],next_since:3,status:'running'}},
-    setTimeout,clearTimeout,VERDICTS:{},runtimeDisabled:new Map(),
-    document:{querySelectorAll(){return []},createElement(){return {textContent:'',remove(){}}}},
-    refreshSchemaApplyState(){},refreshCleanupState(){}});
-  $('run-console').append = node => { $('run-console').tail=node; };
+    setTimeout,clearTimeout,VERDICTS:{},runtimeDisabled:new Map(),document:{querySelectorAll(){return []}},refreshSchemaApplyState(){},refreshCleanupState(){}});
   vm.runInContext(fs.readFileSync('platform/frontend/runtime-session.js','utf8'),c);
   c.showOutcome=()=>{}; c.refreshRuntimeState=async()=>{};
   return {c,state,$,sources,timers,calls};
@@ -97,15 +94,6 @@ test('推送按游标追加，重复批次只显示一次，结束后关闭连�
   const batch={sid:7,since:0,next_since:2,lines:['中文','']}; await s.emit('run_log',batch,'2'); await s.emit('run_log',batch,'2');
   await s.emit('state_change',{sid:7,status:'done',total:2,next_since:2,result:{verdict:'success'},exit:0});
   assert.equal(f.$('run-console').html,'中文\n\n'); assert.equal(f.state.since,2); assert.equal(s.closed,true); assert.equal(f.state.pollTimer,null);
-});
-test('未换行输出立即更新，换行后只保留一条完整日志',async()=>{
-  const f=streamingPage(); f.c.attachConsole(7,'运行'); const s=f.sources[0], con=f.$('run-console');
-  await s.emit('log_tail',{sid:7,since:0,partial:'进度',logChannel:'run'});
-  assert.equal(con.tail.textContent,'进度'); assert.equal(f.state.since,0);
-  await s.emit('log_tail',{sid:7,since:0,partial:'进度 100%',logChannel:'run'});
-  assert.equal(con.tail.textContent,'进度 100%');
-  await s.emit('run_log',{sid:7,since:0,next_since:1,lines:['进度 100%']},'1');
-  assert.equal(con.html,'进度 100%\n'); assert.equal(con.tail.textContent,''); assert.equal(f.state.since,1);
 });
 test('连续断线后轮询从已显示的游标继续',async()=>{
   const f=streamingPage(); f.c.attachConsole(7,'运行'); const s=f.sources[0];

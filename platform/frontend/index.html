@@ -3,282 +3,625 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>lishuttle 本地平台</title>
+<title>LiShuttle 本地运行平台</title>
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
-<header>
+<body data-stage="setup">
+<header id="app-header">
   <div class="header-main">
-    <span class="logo">lishuttle <span>本地运行平台</span></span>
-    <button id="btn-machine-config" aria-expanded="false" aria-controls="machine-config-form">本机工具链（全局）</button>
-    <button id="btn-show-operation" aria-controls="operation-panel">查看操作日志</button>
+    <div class="header-brand">
+      <span class="logo">LiShuttle</span>
+      <span class="logo-sub">本地仿真工作台</span>
+    </div>
+    <div class="header-project-bar">
+      <label class="header-project-label" for="project">
+        <span class="header-field-tag">项目</span>
+        <select id="project" aria-label="当前项目" data-runtime-write aria-describedby="current-project-path"></select>
+      </label>
+      <button type="button" id="btn-project-add" class="btn-ghost" data-runtime-write aria-expanded="false" aria-controls="project-add-form">+ 添加项目</button>
+      <button type="button" id="btn-project-config" class="btn-ghost" aria-expanded="false" aria-controls="project-config-form">目录配置</button>
+    </div>
+    <div class="header-tools">
+      <span id="runtime-status" class="runtime-pill" role="status" aria-live="polite">正在获取运行状态</span>
+      <button type="button" id="btn-machine-config" class="btn-ghost" aria-expanded="false" aria-controls="machine-config-form">本机工具链</button>
+      <button type="button" id="btn-show-operation" class="btn-ghost" aria-controls="operation-panel">操作日志</button>
+    </div>
   </div>
-  <p id="runtime-status" class="runtime-status" role="status" aria-live="polite">正在获取运行状态</p>
-  <form id="machine-config-form" class="hidden">
-    <p class="field-help">VS、CMake、Ninja 和 MSVC 环境脚本属于本机全局配置，所有项目和本地脚本共用。首次打开会自动搜索并保存空缺项；换项目无需重复配置。重新检测只补空缺，已有值可手动修改后保存。</p>
+
+  <form id="project-add-form" class="header-drawer hidden" aria-label="添加本地项目">
+    <div class="drawer-row">
+      <label for="project-path">新项目根目录</label>
+      <input id="project-path" class="txt" placeholder="输入或粘贴 LiShuttle 引擎项目文件夹完整路径" required>
+      <button type="submit" data-runtime-write class="primary">验证并添加</button>
+      <button type="button" id="btn-project-add-close" class="btn-ghost-dark">收起</button>
+    </div>
+    <span class="drawer-help">按目录特征自动识别，不限制文件夹名；添加后保存至本机列表。</span>
+  </form>
+
+  <form id="machine-config-form" class="header-drawer hidden" aria-label="本机全局工具链配置">
+    <div class="drawer-head">
+      <div>
+        <strong>本机工具链（全局共享）</strong>
+        <span class="drawer-help">VS、CMake、Ninja 与 MSVC 环境脚本由所有项目共用；仅编译源码时需要。</span>
+      </div>
+      <button type="button" id="btn-machine-close" class="btn-ghost-dark">收起</button>
+    </div>
     <div id="machine-config-fields" class="profile-fields"></div>
-    <button type="submit" data-runtime-write class="primary">保存本机工具链</button>
-    <button type="button" id="btn-machine-detect" data-runtime-write>自动检测并保存本机工具链</button>
-    <span id="machine-config-note" role="status"></span>
+    <div class="drawer-actions">
+      <button type="submit" data-runtime-write class="primary">保存本机工具链</button>
+      <button type="button" id="btn-machine-detect" data-runtime-write>自动检测并补齐</button>
+      <span id="machine-config-note" role="status"></span>
+    </div>
   </form>
 </header>
-<section id="context-bar" aria-label="当前项目与任务">
-  <div class="view-picker" aria-label="视图选择"><button type="button" id="view-wizard" aria-pressed="true">六阶段向导</button><button type="button" id="view-workbench" aria-pressed="false">工作台</button></div>
-  <div class="context-fields"><span>项目 <strong id="context-project">待选择</strong><span id="desk-project"></span></span><span>预设 <strong id="context-preset">待选择</strong></span><span>程序 <strong id="context-build">待确认</strong></span><span>任务 <strong id="context-task">未加载</strong></span><span>会话 <strong id="context-session">空闲</strong></span></div>
-  <div id="desk-actions" aria-label="任务操作"></div>
-</section>
-<div id="hint" class="hint">把鼠标放到参数上，这里显示说明</div>
-<div class="layout" id="wizard-layout">
- <aside class="workflow-sidebar" aria-label="工作流程">
-  <p class="nav-eyebrow">工作流程</p><nav id="workflow-nav" aria-label="六个工作阶段"></nav>
+
+<section id="pipeline-bar" aria-label="程序执行流程与快捷操作">
+  <nav id="workflow-nav" class="pipeline-steps" aria-label="程序执行流程"></nav>
   <ol id="workflow-steps" class="hidden" aria-hidden="true"></ol>
-  <p class="field-help">按顺序准备，随时返回修改。已有程序可直接使用。</p>
- </aside>
- <main id="workflow-main">
-  <nav class="hidden" aria-hidden="true"><button data-tab="params">参数</button><button data-tab="csv">CSV</button><button data-tab="run">运行</button><button data-tab="results">结果</button></nav>
-<details class="workflow-stage" id="stage-project" data-stage="project" open>
-  <summary><span class="stage-number">01</span><span class="stage-heading"><strong>项目与环境</strong><span id="current-project-name">选择项目 · 确认目录与资源</span></span><span id="stage-project-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
-  <div class="stage-body">
-  <div class="project-context">
-    <label class="project-picker" for="project">当前项目 <select id="project" aria-label="当前项目" data-runtime-write aria-describedby="current-project-path"></select></label>
-    <div class="project-location"><span class="field-help">项目目录</span><p id="current-project-path" class="project-path">尚未选择项目</p></div>
-    <p id="env-note" class="field-help"></p>
+  <div class="pipeline-right">
+    <div class="context-chips" aria-label="当前上下文摘要">
+      <span class="hidden" aria-hidden="true"><strong id="context-project">待选择</strong></span>
+      <button type="button" class="context-chip" data-jump-stage="setup" title="点击配置构建预设与程序">
+        <span class="chip-k">程序</span>
+        <strong id="context-preset">待选择</strong>
+        <span class="chip-sep">·</span>
+        <strong id="context-build">待确认</strong>
+      </button>
+      <button type="button" class="context-chip" data-jump-stage="assembly" title="点击切换或装配任务配置">
+        <span class="chip-k">任务</span>
+        <strong id="context-task">未加载</strong>
+      </button>
+      <span class="context-chip chip-static">
+        <span class="chip-k">会话</span>
+        <strong id="context-session">空闲</strong>
+      </span>
+    </div>
+    <div id="pipeline-actions" class="pipeline-actions" aria-label="核心运行操作">
+      <button type="button" id="btn-preflight" aria-describedby="check-action-reason">运行前检查</button>
+      <button type="button" id="btn-run" aria-describedby="run-action-reason" data-runtime-write class="primary">运行 lishuttle</button>
+      <button type="button" id="btn-build-run" data-runtime-write>增量编译并运行</button>
+      <button type="button" id="btn-stop" class="btn-danger">停止</button>
+    </div>
   </div>
-  <div class="section-heading"><p class="field-help">构建配置与资源路径</p>
-<button id="btn-project-add" data-runtime-write aria-expanded="false" aria-controls="project-add-form">添加项目</button><button id="btn-project-config" aria-expanded="false" aria-controls="project-config-form">项目配置</button></div>  <form id="project-add-form" class="project-add-form hidden">
-    <label for="project-path">项目根目录</label>
-    <input id="project-path" class="txt" placeholder="输入或粘贴 LiShuttle 项目所在文件夹的完整路径" required>
-    <button type="submit" data-runtime-write class="primary">验证并添加</button>
-    <span class="field-help">按目录内容识别，不限制项目名称。添加后保存在本机列表。</span>
-  </form>
-  <form id="project-config-form" class="hidden">
-    <div id="project-config-fields" class="profile-fields"></div>
-    <button type="submit" data-runtime-write class="primary">保存配置</button>
-    <button type="button" id="btn-project-detect">重新检测</button>
-    <span id="project-config-note" role="status"></span>
-  </form>
-<p id="setup-validation" role="alert" aria-live="assertive"></p></div>
-</details>
-<details class="workflow-stage" id="stage-build" data-stage="build" open>
-  <summary><span class="stage-number">02</span><span class="stage-heading"><strong>程序准备</strong><span>复用已有程序，或编译所选配置</span></span><span id="stage-build-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
-  <div class="stage-body">  <section id="build-panel" class="setup-card build-panel" aria-label="项目编译">
-    <label for="build-mode">构建模式 <select id="build-mode" data-runtime-write></select></label>
-    <label for="build-preset">项目预设 <select id="build-preset" data-runtime-write></select></label>
-    <p id="build-summary" class="field-help" role="status"></p>
-    <p id="build-help" class="field-help">修改源码并保存后，点击「编译所选配置」会调用本机 CMake / MSVC，按所选项目预设增量编译并链接受影响的目标；没有变化时可能无需重新编译。请在操作日志中确认本次编译成功，然后重新装配并进行运行前检查。</p>
-  </section>
-<div class="row"><button id="btn-use-executable" aria-describedby="build-action-reason" type="button">使用已识别程序</button><button id="btn-doctor" data-runtime-write>项目体检</button><button id="btn-build" aria-describedby="build-action-reason" data-runtime-write class="primary">编译所选配置</button></div><p id="build-action-reason" class="field-help" role="status">已有匹配程序可直接继续；需要编译时再配置工具链。</p></div>
-</details>
-<details class="workflow-stage" id="stage-inputs" data-stage="inputs" open>
-  <summary><span class="stage-number">03</span><span class="stage-heading"><strong>任务与输入</strong><span>功能、地图、工参与运行配置</span></span><span id="stage-inputs-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
-  <div class="stage-body"><p class="selection-summary" id="selection-note">选择运行配置，或从样例新建。</p>
-<section id="xml-resources" class="setup-card" aria-labelledby="runtime-config-heading">
-  <h2 id="runtime-config-heading">运行配置 XML</h2>
-  <label for="runtime-config-mode">配置来源</label>
-  <select id="runtime-config-mode" class="txt" data-runtime-write><option value="existing">使用当前构建已有配置</option><option value="new">从样例新建／从任务包适配</option><option value="import">导入已有 XML 副本</option></select>
-  <div id="runtime-existing-panel">
-    <div class="row"><select id="runtime-config-select" class="path" aria-label="当前构建运行 XML" data-runtime-write><option value="">请选择运行 XML</option></select><button id="btn-runtime-config-use" type="button" data-runtime-write disabled>使用此配置</button><button id="btn-runtime-config-refresh" type="button" data-runtime-write>刷新列表</button></div>
-    <p class="field-help">读取当前 Bin/runtimelibrary 中的实际 XML，保留参数和资源路径。无需重新选择任务包或地图；缺失资源由运行前检查说明。</p>
-    <pre id="runtime-config-details" class="field-help"></pre>
-  </div>
-  <div id="runtime-import-panel" class="hidden">
-    <label for="runtime-import-source">本机 XML 文件路径</label><input id="runtime-import-source" class="path" data-runtime-write placeholder="例如 D:/saved/runtime.xml">
-    <select id="runtime-import-candidate" class="path" aria-label="任务包已识别的 XML" data-runtime-write><option value="">也可选择已识别的任务包 XML</option></select>
-    <label for="runtime-import-name">导入后的 XML 文件名</label><input id="runtime-import-name" class="txt" data-runtime-write placeholder="例如 saved.xml">
-    <p class="field-help">保留源文件及全部 XML 参数。只允许新增目标；已有同名文件请直接加载或改名。</p>
-    <button id="btn-runtime-import-preview" type="button" data-runtime-write>预览导入</button>
-    <div id="runtime-import-preview" class="hidden"><pre id="runtime-import-preview-text" class="validation-report"></pre><button id="btn-runtime-import-apply" type="button" data-runtime-write disabled>确认导入并使用</button><button id="btn-runtime-import-existing" type="button" data-runtime-write disabled>直接使用当前同名文件</button></div>
-  </div>
-  <p id="runtime-config-status" class="field-help" role="status" aria-live="polite"></p>
 </section>
-<div class="inputs-grid"><div id="task-catalogs" class="input-catalogs hidden">    <div class="panel">
-      <div class="panel-title">地图与场景</div>
-      <label class="field-label" for="map-root">地图工作目录</label>
-      <input id="map-root" class="path">
-      <button id="btn-rescan-map" data-runtime-write class="mini">重新扫描</button>
-      <div id="city-list" tabindex="-1" aria-label="地图场景选择"></div>
-    </div>
-    <div class="panel">
-      <div class="panel-title">任务文件</div>
-      <label class="field-label" for="gongcan-root">工参任务目录</label>
-      <input id="gongcan-root" class="path">
-      <button id="btn-rescan-task" data-runtime-write class="mini">重新扫描</button>
-      <div id="task-list" tabindex="-1" aria-label="工参任务选择"></div>
-    </div>
-</div><div class="input-settings">
-<section class="setup-card" aria-labelledby="task-heading">
-        <h2 id="task-heading">任务设置</h2>
-        <div class="task-fields">
-          <div class="field">
-            <label for="job-name">任务名</label>
-            <input id="job-name" class="txt" placeholder="如 pred-guangzhou">
-            <span id="task-name-note" class="field-help" role="status">装配后同步运行 XML 名称、输出子目录和 Visual Studio 启动项；修改后需重新装配。</span>
-          </div>
-          <div class="field task-id-field">
-            <label for="task-id">任务 ID <span class="muted">-t</span></label>
-            <input id="task-id" class="txt" value="1" title="本次运行编号；预测结果位于任务输出目录的 pred/编号 下">
-          </div>
-        </div>
-        <div class="field">
-          <span class="field-label">运行功能 <span class="muted">-f</span></span>
-          <div id="func-radios"></div>
-        </div>
-      </section>
 
-      <section id="assembly-input-files" class="setup-card hidden" aria-labelledby="files-heading">
-        <h2 id="files-heading">输入文件</h2>
-        <div class="field">
-          <label for="engineering-path">工参文件 <span class="file-type">CSV</span></label>
-          <select id="engineering-path" class="path" disabled></select>
-          <span id="engineering-reason" class="field-help">先选择工参任务</span>
-        </div>
-        <div class="field config-source-field">
-          <label class="check-option"><input type="checkbox" id="use-existing-schema" disabled> 使用任务已有运行配置 <span class="file-type">XML</span></label>
-          <select id="schema-source" class="path" aria-label="运行配置 XML 文件" disabled></select>
-          <label class="check-option secondary-option" title="只修改复制后的 XML 中的 EngineeringFilePath，指向上方选定的 CSV；不会修改 CSV 内容。不勾选则保留 XML 原路径。"><input type="checkbox" id="sync-engineering" disabled> 将 XML 工参路径改为上方所选 CSV</label>
-        </div>
-        <div id="existing-schema-options" class="field hidden">
-          <label for="schema-polygon">区域文件</label>
-          <select id="schema-polygon" class="path"></select>
-          <span class="field-help">选择对应地图后生成本地路径；生成副本的 name 与任务名一致，原文件、计算参数及注释保留。特殊索引、场景和路测等路径可在下方明确修改，预览后确认。</span>
-          <details>
-            <summary>修改本地资源路径</summary>
-            <p class="field-help">根据当前项目、地图和工参任务自动填入本机路径，可手动调整。区域文件统一使用上方选择。留空恢复自动值；不会修改源 XML。</p>
-            <p id="local-path-status" class="field-help" role="status" aria-live="polite">选择地图与任务运行配置后识别本地路径。</p>
-            <div id="local-path-fields"></div>
-          </details>
-        </div>
-        <div class="field">
-          <button id="btn-save-task-binding" data-runtime-write type="button">保存当前工参与地图对应关系</button>
-          <span id="task-binding-note" class="field-help" role="status">选择工参及地图后可保存；对应关系仅在当前项目生效。</span>
-        </div>
-      </section>
+<div id="hint" class="toast-banner is-idle" role="status" aria-live="polite"></div>
+<p id="setup-validation" class="alert-banner" role="alert" aria-live="assertive"></p>
 
-</div>
-</div>
-<details id="csv-editor"><summary>查看与编辑所选工参 CSV</summary><p id="csv-dirty-status" class="field-help" role="status">修改后请保存，再切换文件或运行。</p>
-<button id="btn-csv-discard" type="button" class="hidden">放弃未保存修改并重新加载</button>    <section id="tab-csv" class="legacy-view">
-      <div class="row">
-        <select id="csv-path" aria-label="当前编辑的工参 CSV 文件" class="path"></select>
-        <button id="btn-csv-load" class="mini">加载</button>
-        <button id="btn-csv-save" data-runtime-write class="mini primary">保存(备份.bak)</button>
-        <span class="lbl">整列设置：</span>
-        <input id="csv-col" aria-label="整列设置的列名" class="txt s" placeholder="列名(中英文均可)">
-        <input id="csv-val" aria-label="整列设置的新值" class="txt s" placeholder="值">
-        <button id="btn-csv-col" data-runtime-write class="mini">应用整列</button>
-        <span id="csv-msg" class="muted"></span>
+<main id="app-main">
+  <!-- 阶段 01：环境与程序准备 -->
+  <section id="panel-setup" class="pipeline-panel" data-panel="setup" aria-label="环境与程序准备">
+    <div class="panel-header">
+      <div>
+        <h1>01 · 环境与程序准备</h1>
+        <p class="panel-sub">确认项目目录与数据路径，选择构建预设并验证可用可执行程序。</p>
       </div>
-      <div id="csv-save-conflict" hidden></div><div id="csv-wrap" class="csv-wrap"><span class="muted">选择工参后自动带入同一文件，点击加载查看内容</span></div>
-    </section>
+      <div class="panel-header-actions">
+        <span id="stage-project-status" class="stage-status">待确认</span>
+        <span id="stage-build-status" class="stage-status">待确认</span>
+        <button type="button" class="btn-next-stage" data-jump-stage="assembly">下一步：任务与装配 →</button>
+      </div>
+    </div>
 
-</details>
-</div>
-</details>
-<details class="workflow-stage" id="stage-assembly" data-stage="assembly" open>
-  <summary><span class="stage-number">04</span><span class="stage-heading"><strong>装配与确认</strong><span>核对来源与目标，生成运行配置</span></span><span id="stage-assembly-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
-  <div class="stage-body"><p id="assembly-summary" class="selection-summary">装配前请核对目标程序、输入来源和任务名称。</p>
-<section class="setup-card assembly-card" aria-labelledby="assembly-heading">
-        <h2 id="assembly-heading">资源与装配</h2>
-        <div class="assembly-actions">
+    <div class="setup-grid">
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>项目与业务目录</h2>
+            <p id="current-project-name" class="card-sub">尚未选择项目</p>
+          </div>
+        </div>
+        <div class="info-strip">
+          <div>
+            <span class="meta-label">项目根目录</span>
+            <p id="current-project-path" class="mono-path">尚未选择项目</p>
+          </div>
+          <p id="env-note" class="meta-note"></p>
+        </div>
+        <form id="project-config-form">
+          <div id="project-config-fields" class="profile-fields"></div>
+          <div class="form-footer">
+            <button type="submit" data-runtime-write class="primary">保存目录配置</button>
+            <button type="button" id="btn-project-detect">重新检测路径</button>
+            <span id="project-config-note" class="field-help" role="status"></span>
+          </div>
+        </form>
+      </article>
+
+      <article id="build-panel" class="card" aria-label="程序构建与准备">
+        <div class="card-head">
+          <div>
+            <h2>程序准备</h2>
+            <p class="card-sub">已有匹配可执行文件可直接复用；修改源码后支持增量编译。</p>
+          </div>
+        </div>
+        <div class="build-selectors">
+          <label class="field-group" for="build-mode">
+            <span>构建模式</span>
+            <select id="build-mode" data-runtime-write></select>
+          </label>
+          <label class="field-group" for="build-preset">
+            <span>CMake 预设</span>
+            <select id="build-preset" data-runtime-write></select>
+          </label>
+        </div>
+        <div class="build-status-box">
+          <p id="build-summary" class="status-text" role="status"></p>
+          <p id="build-help" class="field-help">修改源码并保存后，点击「增量编译」会调用本机 CMake / MSVC 按所选预设增量编译并链接受影响目标，不会触发无关全量重建。</p>
+        </div>
+        <div class="card-actions">
+          <button type="button" id="btn-use-executable" aria-describedby="build-action-reason">使用已识别程序</button>
+          <button type="button" id="btn-doctor" data-runtime-write>项目体检</button>
+          <button type="button" id="btn-build" aria-describedby="build-action-reason" data-runtime-write class="primary">编译所选配置</button>
+        </div>
+        <p id="build-action-reason" class="field-help action-reason" role="status">已有匹配程序可直接继续；需要编译时再配置工具链。</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- 阶段 02：任务与配置装配 -->
+  <section id="panel-assembly" class="pipeline-panel hidden" data-panel="assembly" aria-label="任务与配置装配">
+    <div class="panel-header">
+      <div>
+        <h1>02 · 任务与配置装配</h1>
+        <p class="panel-sub" id="selection-note">选择当前构建已有配置，或从样例新建、导入外部 XML。</p>
+      </div>
+      <div class="panel-header-actions">
+        <span id="stage-inputs-status" class="stage-status">待确认</span>
+        <span id="stage-assembly-status" class="stage-status">待确认</span>
+        <button type="button" class="btn-next-stage" data-jump-stage="workspace">进入工作台 →</button>
+      </div>
+    </div>
+
+    <div class="assembly-topbar">
+      <div class="mode-switcher" role="tablist" aria-label="运行配置来源">
+        <button type="button" class="mode-tab" role="tab" data-config-mode="existing" aria-selected="true">使用当前构建已有配置</button>
+        <button type="button" class="mode-tab" role="tab" data-config-mode="new" aria-selected="false">从样例新建 / 任务包适配</button>
+        <button type="button" class="mode-tab" role="tab" data-config-mode="import" aria-selected="false">导入已有 XML 副本</button>
+        <select id="runtime-config-mode" class="sr-select" aria-label="配置来源" data-runtime-write>
+          <option value="existing">使用当前构建已有配置</option>
+          <option value="new">从样例新建／从任务包适配</option>
+          <option value="import">导入已有 XML 副本</option>
+        </select>
+      </div>
+      <details id="cleanup-options" class="cleanup-disclosure">
+        <summary>清理平台历史配置</summary>
+        <div class="cleanup-body card">
+          <p class="field-help">检查当前构建目录，保留当前或最近运行单，仅归档平台生成的可核验历史 XML、备份与对应启动项至 <code>docs/runtime-config-archives</code>。</p>
+          <div class="row">
+            <button id="btn-cleanup-preview" data-runtime-write type="button">预览可清理配置</button>
+            <span id="cleanup-note" class="field-help" role="status"></span>
+          </div>
+          <div id="cleanup-preview" class="hidden">
+            <pre id="cleanup-preview-text" class="console compact-console"></pre>
+            <button id="btn-cleanup-apply" data-runtime-write type="button" disabled>归档并清理以上配置</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <!-- 来源 A：使用当前构建已有配置 -->
+    <div id="runtime-existing-panel" class="card mode-panel">
+      <div class="existing-grid">
+        <div class="existing-left">
+          <div class="card-head">
+            <h2>当前构建运行配置（Bin/runtimelibrary）</h2>
+            <button id="btn-runtime-config-refresh" type="button" class="mini" data-runtime-write>刷新列表</button>
+          </div>
+          <select id="runtime-config-select" class="path" aria-label="当前构建运行 XML" data-runtime-write>
+            <option value="">请选择运行 XML</option>
+          </select>
+          <p id="runtime-config-status" class="field-help" role="status" aria-live="polite"></p>
+          <pre id="runtime-config-details" class="meta-pre"></pre>
+        </div>
+        <div class="existing-right">
+          <h2>执行选择</h2>
+          <p class="field-help">直接加载保留 XML 原参数与路径，无需重新选择地图或任务包。</p>
+          <div id="existing-exec-slot" class="desk-exec-controls">
+            <label class="field-group" for="existing-func-select">
+              <span>运行功能 (-f)</span>
+              <select id="existing-func-select" data-runtime-write></select>
+            </label>
+            <label class="field-group" for="existing-task-id">
+              <span>任务 ID (-t)</span>
+              <input id="existing-task-id" class="txt" type="text" data-runtime-write>
+            </label>
+          </div>
+          <div class="row" style="margin-top: 14px;">
+            <button id="btn-runtime-config-use" type="button" data-runtime-write class="primary" disabled>使用此配置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 来源 B：导入外部 XML 副本 -->
+    <div id="runtime-import-panel" class="card mode-panel hidden">
+      <h2>导入已有 XML 副本</h2>
+      <p class="field-help">按字节保留源文件及全部参数并复制到当前构建；已有同名文件请直接加载或更换文件名。</p>
+      <div class="import-grid">
+        <label class="field-group" for="runtime-import-source">
+          <span>本机 XML 文件路径</span>
+          <input id="runtime-import-source" class="txt" data-runtime-write placeholder="例如 D:/saved/runtime.xml">
+        </label>
+        <label class="field-group" for="runtime-import-candidate">
+          <span>或选择已识别的任务包 XML</span>
+          <select id="runtime-import-candidate" class="path" aria-label="任务包已识别的 XML" data-runtime-write>
+            <option value="">也可选择已识别的任务包 XML</option>
+          </select>
+        </label>
+        <label class="field-group" for="runtime-import-name">
+          <span>导入后的 XML 文件名</span>
+          <input id="runtime-import-name" class="txt" data-runtime-write placeholder="例如 saved.xml">
+        </label>
+      </div>
+      <div class="row" style="margin-top: 12px;">
+        <button id="btn-runtime-import-preview" type="button" data-runtime-write>预览导入</button>
+      </div>
+      <div id="runtime-import-preview" class="preview-box hidden">
+        <pre id="runtime-import-preview-text" class="validation-report"></pre>
+        <div class="row">
+          <button id="btn-runtime-import-apply" type="button" data-runtime-write class="primary" disabled>确认导入并使用</button>
+          <button id="btn-runtime-import-existing" type="button" data-runtime-write disabled>直接使用当前同名文件</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 来源 C：从样例新建 / 任务包适配 -->
+    <div id="new-assembly-panel" class="assembly-new-grid hidden">
+      <div id="task-catalogs" class="catalog-column hidden">
+        <div class="card catalog-card">
+          <div class="card-head">
+            <h2>1 · 地图与场景</h2>
+            <button id="btn-rescan-map" data-runtime-write class="mini">重新扫描</button>
+          </div>
+          <label class="sr-only" for="map-root">地图工作目录</label>
+          <input id="map-root" class="path" aria-label="地图工作目录">
+          <div id="city-list" class="scroll-list" tabindex="-1" aria-label="地图场景选择"></div>
+        </div>
+        <div class="card catalog-card">
+          <div class="card-head">
+            <h2>2 · 工参任务包</h2>
+            <button id="btn-rescan-task" data-runtime-write class="mini">重新扫描</button>
+          </div>
+          <label class="sr-only" for="gongcan-root">工参任务目录</label>
+          <input id="gongcan-root" class="path" aria-label="工参任务目录">
+          <div id="task-list" class="scroll-list" tabindex="-1" aria-label="工参任务选择"></div>
+        </div>
+      </div>
+
+      <div class="settings-column">
+        <section class="card" aria-labelledby="task-heading">
+          <h2 id="task-heading">3 · 任务与功能设置</h2>
+          <div id="shared-task-identity" class="task-identity-block">
+            <div class="task-fields">
+              <div class="field-group">
+                <label for="job-name">任务名</label>
+                <input id="job-name" class="txt" placeholder="如 pred-guangzhou">
+              </div>
+              <div class="field-group task-id-field">
+                <label for="task-id">任务 ID <span class="muted">-t</span></label>
+                <input id="task-id" class="txt" value="1" title="本次运行编号；预测结果位于任务输出目录的 pred/编号 下">
+              </div>
+            </div>
+            <span id="task-name-note" class="field-help" role="status">装配后同步运行 XML 名称、输出子目录与 Visual Studio 启动项。</span>
+            <div class="field-group" style="margin-top: 12px;">
+              <span class="field-label">运行功能 <span class="muted">-f</span></span>
+              <div id="func-radios"></div>
+              <span id="func-desc" class="field-help"></span>
+            </div>
+          </div>
+        </section>
+
+        <section id="assembly-input-files" class="card hidden" aria-labelledby="files-heading">
+          <h2 id="files-heading">4 · 输入文件与本地路径</h2>
+          <div class="field-group">
+            <label for="engineering-path">工参文件 <span class="file-type">CSV</span></label>
+            <select id="engineering-path" class="path" disabled></select>
+            <span id="engineering-reason" class="field-help">先选择工参任务</span>
+          </div>
+          <div class="field-group config-source-field">
+            <label class="check-option"><input type="checkbox" id="use-existing-schema" disabled> 使用任务已有运行配置 <span class="file-type">XML</span></label>
+            <select id="schema-source" class="path" aria-label="运行配置 XML 文件" disabled></select>
+            <label class="check-option secondary-option" title="只修改复制后的 XML 中的 EngineeringFilePath，指向上方选定的 CSV；不会修改 CSV 内容。"><input type="checkbox" id="sync-engineering" disabled> 将 XML 工参路径改为上方所选 CSV</label>
+          </div>
+          <div id="existing-schema-options" class="field-group hidden">
+            <label for="schema-polygon">区域文件</label>
+            <select id="schema-polygon" class="path"></select>
+            <details class="nested-details">
+              <summary>修改本地资源路径（可选）</summary>
+              <p id="local-path-status" class="field-help" role="status" aria-live="polite">选择地图与任务运行配置后识别本地路径。</p>
+              <div id="local-path-fields"></div>
+            </details>
+          </div>
+          <div class="row" style="margin-top: 12px;">
+            <button id="btn-save-task-binding" data-runtime-write type="button">保存工参与地图对应关系</button>
+            <span id="task-binding-note" class="field-help" role="status">选择工参及地图后可保存；仅在当前项目生效。</span>
+          </div>
+        </section>
+      </div>
+
+      <div class="assembly-column">
+        <section class="card assembly-card" aria-labelledby="assembly-heading">
+          <h2 id="assembly-heading">5 · 装配与生成</h2>
+          <p id="assembly-summary" class="info-summary">装配前请核对目标程序、输入来源和任务名称。</p>
           <div id="assembly-resource-options" class="resource-options hidden">
             <label id="antenna-option" class="check-option hidden"><input type="checkbox" id="copy-antennas" disabled> 装配任务天线 <span class="field-help">整目录，带备份</span></label>
             <label class="check-option"><input type="checkbox" id="copy-files" checked> 装配任务模型 <span class="field-help">带备份</span></label>
           </div>
-          <button id="btn-render" aria-describedby="assembly-action-reason" data-runtime-write class="primary">装配并渲染</button>
-        </div>
-        <details id="cleanup-options">
-          <summary>清理平台历史配置</summary>
-          <p class="field-help">检查当前项目所选构建目录。保留当前运行单；未装配时保留最近一次生成的运行单。仅归档可确认由平台生成的历史 XML、备份、渲染记录、任务 env 和对应平台启动项，原始数据及仿真结果保留。归档位于工作流 docs/runtime-config-archives，可按 restore.json 恢复。</p>
-          <button id="btn-cleanup-preview" data-runtime-write type="button">预览可清理配置</button>
-          <div id="cleanup-preview" class="hidden">
-            <pre id="cleanup-preview-text" class="console"></pre>
-            <button id="btn-cleanup-apply" data-runtime-write type="button" disabled>归档并清理以上配置</button>
+          <div class="row" style="margin-top: 12px;">
+            <button id="btn-render" aria-describedby="assembly-action-reason" data-runtime-write class="primary">装配并渲染</button>
           </div>
-          <p id="cleanup-note" class="field-help" role="status"></p>
-        </details>
-        <div id="schema-preview" class="hidden">
-          <pre id="schema-preview-text" class="console"></pre>
-          <button id="btn-apply-schema" aria-describedby="schema-apply-status" data-runtime-write class="primary">确认装配此配置</button>
+          <p id="assembly-action-reason" class="field-help action-reason" role="status"></p>
+          <div id="schema-preview" class="preview-box hidden">
+            <pre id="schema-preview-text" class="console compact-console"></pre>
+            <div class="row">
+              <button id="btn-apply-schema" aria-describedby="schema-apply-status" data-runtime-write class="primary">确认装配此配置</button>
+              <span id="schema-apply-status" class="field-help" role="status" aria-live="polite"></span>
+            </div>
+          </div>
+          <pre id="render-output" class="console compact-console hidden"></pre>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <!-- 阶段 03：日常工作台 · 编辑与预检 -->
+  <section id="panel-workspace" class="pipeline-panel hidden" data-panel="workspace" aria-label="工作台编辑与检查">
+    <div id="workbench" class="workspace-grid">
+      <aside id="desk-resources" class="card desk-sidebar" aria-label="任务与资源速览">
+        <div class="sidebar-section">
+          <div class="sidebar-head">
+            <h2>当前任务</h2>
+            <button type="button" class="mini" data-jump-stage="assembly">切换 / 新建</button>
+          </div>
+          <p id="desk-current-task" class="desk-task-summary">尚未加载任务，请先在「任务与装配」中选择或新建。</p>
+          <div class="desk-exec-controls">
+            <label class="field-group" for="desk-func-select">
+              <span>运行功能 (-f)</span>
+              <select id="desk-func-select" data-runtime-write></select>
+            </label>
+            <label class="field-group" for="desk-task-id">
+              <span>任务 ID (-t)</span>
+              <input id="desk-task-id" class="txt" type="text" data-runtime-write>
+            </label>
+          </div>
         </div>
-        <pre id="render-output" class="console hidden"></pre>
+
+        <div class="sidebar-section">
+          <div class="sidebar-head">
+            <h3>已有配置快切</h3>
+          </div>
+          <div id="desk-xml-quicklist" class="quick-list" aria-label="当前构建运行配置"></div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-head">
+            <h3>最近运行</h3>
+            <button type="button" class="mini" data-jump-stage="results">全部</button>
+          </div>
+          <div id="desk-history-quicklist" class="quick-list" aria-label="最近运行速览"></div>
+        </div>
+      </aside>
+
+      <section id="desk-editor" class="card desk-editor" aria-label="参数和工参编辑">
+        <div class="editor-tabbar" role="tablist" aria-label="工作台编辑区">
+          <button type="button" id="tab-btn-params" class="editor-tab is-active" role="tab" aria-selected="true" data-editor-tab="params">
+            XML 参数 <span id="badge-xml-dirty" class="dirty-dot hidden" title="有未保存参数"></span>
+          </button>
+          <button type="button" id="tab-btn-csv" class="editor-tab" role="tab" aria-selected="false" data-editor-tab="csv">
+            工参 CSV <span id="badge-csv-dirty" class="dirty-dot hidden" title="有未保存工参"></span>
+          </button>
+          <span id="desk-editor-file" class="editor-file-pill"></span>
+        </div>
+
+        <section id="tab-params" class="editor-pane" aria-labelledby="parameters-heading">
+          <div id="params-toolbar" class="params-toolbar hidden">
+            <div class="toolbar-controls">
+              <label for="params-scope">范围
+                <select id="params-scope" class="txt">
+                  <option value="current">本功能可配置 + 未分类</option>
+                  <option value="active">本功能当前生效参数</option>
+                  <option value="all">全部已识别参数</option>
+                </select>
+              </label>
+              <label for="params-search">搜索
+                <input id="params-search" class="txt" type="search" placeholder="参数名、中文说明或当前值">
+              </label>
+              <span id="params-summary" class="params-stat" role="status" aria-live="polite"></span>
+            </div>
+            <details class="params-info-toggle">
+              <summary>文件来源与功能说明</summary>
+              <p id="params-source" class="field-help"></p>
+              <div id="params-profile" class="field-help"></div>
+            </details>
+            <section id="indoor-building-panel" class="indoor-banner hidden" aria-label="室内建筑导出">
+              <div class="indoor-banner-info">
+                <strong>室内预测：building.txt 建筑导出</strong>
+                <p id="indoor-building-status" role="status" aria-live="polite"></p>
+              </div>
+              <div class="row">
+                <button id="btn-enable-indoor-building" type="button" data-runtime-write disabled>启用 building.txt 导出</button>
+                <button id="btn-reload-indoor-building" type="button">重新检查源码</button>
+                <button id="btn-indoor-building-build" type="button">前往重新编译</button>
+              </div>
+            </section>
+          </div>
+          <div id="params-dirty-bar" class="dirty-action-bar">
+            <button id="btn-params-save" data-runtime-write type="button" class="primary hidden">重试保存未完成的修改</button>
+            <button id="btn-params-discard" type="button" class="hidden">放弃未保存的参数修改</button>
+          </div>
+          <div id="xml-save-conflict" class="conflict-box" hidden></div>
+          <h2 id="parameters-heading" class="sr-only">配置参数</h2>
+          <div id="params-area"></div>
+        </section>
+
+        <section id="csv-editor" class="editor-pane hidden" aria-label="工参 CSV 编辑器">
+          <div id="tab-csv">
+            <div class="csv-toolbar">
+              <div class="csv-file-row">
+                <select id="csv-path" aria-label="当前编辑的工参 CSV 文件" class="path"></select>
+                <button id="btn-csv-load" class="mini" type="button">加载</button>
+                <button id="btn-csv-save" data-runtime-write class="mini primary" type="button">保存(备份.bak)</button>
+                <button id="btn-csv-discard" type="button" class="mini hidden">放弃未保存修改并重新加载</button>
+              </div>
+              <div class="csv-batch-row">
+                <span class="lbl">整列设置</span>
+                <input id="csv-col" aria-label="整列设置的列名" class="txt s" placeholder="列名(中英文均可)">
+                <input id="csv-val" aria-label="整列设置的新值" class="txt s" placeholder="值">
+                <button id="btn-csv-col" data-runtime-write class="mini" type="button">应用整列</button>
+                <span id="csv-dirty-status" class="field-help dirty-text" role="status"></span>
+                <span id="csv-msg" class="muted"></span>
+              </div>
+            </div>
+            <div id="csv-save-conflict" class="conflict-box" hidden></div>
+            <div id="csv-wrap" class="csv-wrap"><span class="muted">选择工参后自动带入同一文件，点击加载查看内容</span></div>
+          </div>
+        </section>
       </section>
 
-<p id="schema-apply-status" class="field-help" role="status" aria-live="polite"></p>
-<p id="assembly-action-reason" class="field-help" role="status"></p></div>
-</details>
-<details class="workflow-stage" id="stage-check" data-stage="check" open>
-  <summary><span class="stage-number">05</span><span class="stage-heading"><strong>参数与运行前检查</strong><span>调整目标参数，核对运行依赖</span></span><span id="stage-check-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
-  <div class="stage-body"><section id="tab-params">
-<section class="parameters-section" aria-labelledby="parameters-heading">
-        <div class="section-heading">
-          <h2 id="parameters-heading">配置参数</h2>
-          <span class="field-help">显示当前运行 XML 的实际字段；按功能筛选只调整展示，不改变参数值</span>
+      <aside id="desk-review" class="card desk-review" aria-label="检查与运行概览">
+        <div class="review-section">
+          <div class="sidebar-head">
+            <h2>运行前检查</h2>
+            <span id="stage-check-status" class="stage-status">待确认</span>
+          </div>
+          <p id="check-action-reason" class="field-help" role="status">装配后检查当前运行配置。</p>
+          <pre id="preflight-report" class="validation-report preflight-box" aria-live="polite">请选择运行配置后检查</pre>
         </div>
-        <div id="params-toolbar" class="params-toolbar hidden">
-          <label for="params-scope">显示范围 <select id="params-scope" class="txt"><option value="current">本功能可配置 + 未分类</option><option value="active">本功能当前生效参数</option><option value="all">全部已识别参数</option></select></label>
-          <label for="params-search">搜索参数 <input id="params-search" class="txt" type="search" placeholder="参数名、中文说明或当前值"></label>
-          <p id="params-summary" role="status" aria-live="polite"></p>
-          <p id="params-source" class="field-help"></p>
-          <div id="params-profile" class="field-help"></div>
-          <section id="indoor-building-panel" class="validation-report hidden" aria-label="室内建筑导出">
-            <strong>室内预测：building.txt 建筑导出</strong>
-            <p id="indoor-building-status" role="status" aria-live="polite"></p>
-            <p class="field-help">此项修改当前项目源码的编译开关，室内预测的路损步骤会导出到实际路损结果目录；须重新编译后才会生效。</p>
-            <div class="row"><button id="btn-enable-indoor-building" type="button" data-runtime-write disabled>启用 building.txt 导出</button><button id="btn-reload-indoor-building" type="button">重新检查源码</button><button id="btn-indoor-building-build" type="button">前往重新编译</button></div>
-          </section>
-          <p class="field-help">已调研功能按源码调用链展示，包含其路损和数据依赖；“当前生效”按已确认开关过滤，实际运行还取决于数据与引擎分支。未分类及其他功能字段仍保留在全部视图。修改写入运行 XML 副本并备份；小区计算半径仍优先写入工参 CSV。</p>
+
+        <div class="review-section">
+          <div class="sidebar-head">
+            <h3>运行状态与结果</h3>
+            <span id="stage-run-status" class="stage-status">待确认</span>
+          </div>
+          <p id="run-info" class="field-help">尚未装配</p>
+          <p id="run-action-reason" class="field-help" role="status">完成装配与检查后启动。</p>
+          <div id="desk-outcome-slot"></div>
+          <button type="button" class="btn-link-block" data-jump-stage="results">查看完整结果、业务卡与历史对比 →</button>
         </div>
-        <div class="row"><button id="btn-params-save" data-runtime-write type="button" class="hidden">重试保存未完成的修改</button><button id="btn-params-discard" type="button" class="hidden">放弃未保存的参数修改</button></div>
-        <div id="xml-save-conflict" hidden></div>
-        <div id="params-area"></div>
-      </section>
-</section>
-<div class="row"><button id="btn-preflight" aria-describedby="check-action-reason">运行前检查</button><span id="check-action-reason" class="field-help" role="status">装配后检查当前运行配置。</span></div>      <pre id="preflight-report" class="validation-report" aria-live="polite">运行前检查会定位缺失输入；启动时将再次检查。</pre>
-</div>
-</details>
-<details class="workflow-stage" id="stage-run" data-stage="run" open>
-  <summary><span class="stage-number">06</span><span class="stage-heading"><strong>运行与结果</strong><span>启动本次任务，查看产物与结果</span></span><span id="stage-run-status" class="stage-status">待确认</span><span class="stage-toggle"><span class="stage-toggle-expand">展开</span><span class="stage-toggle-collapse">收起</span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg></span></summary>
-  <div class="stage-body"><section id="tab-run"><div class="row"><span id="run-info" class="muted">尚未装配</span><button id="btn-run" aria-describedby="run-action-reason" data-runtime-write class="primary">运行 lishuttle</button><button id="btn-build-run" type="button" data-runtime-write>增量编译并运行</button><span id="run-status" class="badge hidden"></span></div><p id="run-action-reason" class="field-help" role="status">完成装配与检查后启动。</p>
-<pre id="run-outcome" class="validation-report" aria-live="polite"></pre>
-</section>
-<section id="history-resources" class="run-history" aria-labelledby="run-history-title">
-  <div class="row"><strong id="run-history-title">最近运行</strong><button id="btn-history-refresh" class="mini">刷新记录</button><span id="run-history-page" class="muted"></span><button id="btn-history-prev" class="mini" disabled>上一页</button><button id="btn-history-next" class="mini" disabled>下一页</button></div>
-  <p id="run-history-status" class="field-help" role="status">运行记录保存在本机，按当前项目查看。</p>
-  <div id="run-history-list" class="history-list" aria-label="当前项目最近运行"></div>
-  <section id="history-comparison" hidden aria-label="历史参数比较">
-    <div class="row"><button type="button" id="btn-history-compare" class="mini">比较当前参数</button><button type="button" id="btn-history-rerun" class="mini" data-runtime-write disabled>用当前配置重跑</button></div>
-    <pre id="history-comparison-text" class="validation-report" aria-live="polite"></pre>
+      </aside>
+    </div>
   </section>
-</section>
-<section id="tab-results" class="legacy-view">
-      <div class="row">
-        <span class="lbl">任务名：</span><input id="result-job" class="txt" placeholder="与运行时的任务名一致">
-        <button id="btn-results" class="mini">查看</button>
-        <label><input id="result-directory-only" type="checkbox">仅浏览任务目录</label>
-        <button id="btn-open-dir" class="mini">打开目录</button>
-        <button id="btn-open-archive" class="mini" disabled>打开本次归档</button>
-        <span id="result-status" class="badge hidden"></span>
+
+  <!-- 阶段 04：运行与结果核查 -->
+  <section id="panel-results" class="pipeline-panel hidden" data-panel="results" aria-label="运行与结果">
+    <div class="panel-header">
+      <div>
+        <h1>04 · 运行与结果</h1>
+        <p class="panel-sub">核查进程状态、产物完整性、业务指标卡与历史参数对比。</p>
       </div>
-      <pre id="result-validation" class="validation-report" aria-live="polite"></pre>
-      <section id="result-card" class="result-card" hidden aria-labelledby="result-card-title">
-        <h3 id="result-card-title"></h3><pre id="result-card-body" class="validation-report"></pre>
-      </section>
-      <div class="cols2">
-        <div><div class="panel-title">输出文件</div><div id="result-files"></div>
-</div>
-        <div><div class="panel-title">日志尾部（红=ERROR/FATAL）</div><pre id="result-log" class="console short"></pre></div>
+      <div class="panel-header-actions">
+        <button type="button" class="btn-next-stage" data-jump-stage="workspace">← 返回编辑与检查</button>
       </div>
-    </section>
-</div>
+    </div>
+
+    <div class="results-layout">
+      <div class="results-main">
+        <section id="tab-run" class="card">
+          <div class="card-head">
+            <h2>当前会话结论</h2>
+            <span id="run-status" class="badge hidden"></span>
+          </div>
+          <pre id="run-outcome" class="validation-report" aria-live="polite"></pre>
+        </section>
+
+        <section id="tab-results" class="card">
+          <div class="card-head">
+            <h2>产物核查与业务摘要</h2>
+            <span id="result-status" class="badge hidden"></span>
+          </div>
+          <div class="row results-query-row">
+            <span class="lbl">任务名</span>
+            <input id="result-job" class="txt" placeholder="与运行时的任务名一致">
+            <button id="btn-results" class="mini" type="button">查看</button>
+            <label class="check-option"><input id="result-directory-only" type="checkbox"> 仅浏览任务目录</label>
+            <button id="btn-open-dir" class="mini" type="button">打开目录</button>
+            <button id="btn-open-archive" class="mini" type="button" disabled>打开本次归档</button>
+          </div>
+          <section id="result-card" class="result-card" hidden aria-labelledby="result-card-title">
+            <h3 id="result-card-title"></h3>
+            <pre id="result-card-body" class="validation-report"></pre>
+          </section>
+          <pre id="result-validation" class="validation-report" aria-live="polite"></pre>
+          <div class="cols2">
+            <div>
+              <div class="panel-title">输出文件</div>
+              <div id="result-files"></div>
+            </div>
+            <div>
+              <div class="panel-title">日志尾部（红=ERROR/FATAL）</div>
+              <pre id="result-log" class="console short"></pre>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <aside id="history-resources" class="card run-history" aria-labelledby="run-history-title">
+        <div class="card-head">
+          <h2 id="run-history-title">最近运行</h2>
+          <div class="row" style="margin:0">
+            <button id="btn-history-refresh" class="mini" type="button">刷新</button>
+            <button id="btn-history-prev" class="mini" type="button" disabled>上一页</button>
+            <button id="btn-history-next" class="mini" type="button" disabled>下一页</button>
+          </div>
+        </div>
+        <div class="history-meta-bar">
+          <span id="run-history-status" class="field-help" role="status">运行记录保存在本机，按当前项目查看。</span>
+          <span id="run-history-page" class="muted"></span>
+        </div>
+        <div id="run-history-list" class="history-list" aria-label="当前项目最近运行"></div>
+        <section id="history-comparison" class="history-compare-box" hidden aria-label="历史参数比较">
+          <div class="row">
+            <button type="button" id="btn-history-compare" class="mini">比较当前参数</button>
+            <button type="button" id="btn-history-rerun" class="mini primary" data-runtime-write disabled>用当前配置重跑</button>
+          </div>
+          <pre id="history-comparison-text" class="validation-report" aria-live="polite"></pre>
+        </section>
+      </aside>
+    </div>
+  </section>
+</main>
+
+<!-- 底部可折叠操作日志抽屉 -->
+<details id="operation-panel" class="operation-panel">
+  <summary>
+    <div class="op-summary-left">
+      <strong id="operation-title">操作日志</strong>
+      <span id="run-connection" class="field-help" role="status" aria-live="polite">空闲</span>
+    </div>
+    <div class="op-summary-right">
+      <span class="op-toggle-hint">展开 / 收起终端</span>
+    </div>
+  </summary>
+  <div class="operation-body">
+    <div id="desk-log-tools" class="log-toolbar">
+      <label>通道
+        <select id="log-channel">
+          <option value="build">编译日志</option>
+          <option value="run" selected>运行日志</option>
+        </select>
+      </label>
+      <label>显示
+        <select id="log-filter">
+          <option value="all">所有行</option>
+          <option value="error">错误</option>
+          <option value="warning">警告</option>
+        </select>
+      </label>
+      <label>高亮关键词
+        <input id="log-keyword" type="search" maxlength="120" placeholder="输入关键词高亮">
+      </label>
+      <span id="log-window-note" class="field-help"></span>
+      <div class="log-actions">
+        <button id="btn-export-log" type="button" disabled title="导出当前会话截至此刻的全部控制台日志">导出日志</button>
+      </div>
+    </div>
+    <div id="compiler-diagnostics" aria-label="编译诊断"></div>
+    <pre id="channel-console" class="console" aria-label="所选通道的日志" tabindex="0"></pre>
+    <pre id="run-console" class="console hidden" aria-label="当前操作日志"></pre>
+  </div>
 </details>
-</main></div>
-<task-workbench id="workbench" hidden>
-  <details id="desk-resources" open><summary>任务与资源</summary><p id="desk-current-task" class="selection-summary"></p><div id="desk-xml"></div><div id="desk-history"></div></details>
-  <section id="desk-editor" aria-label="参数和工参编辑"><h2>任务编辑</h2><div id="desk-params"></div><div id="desk-csv"></div></section>
-  <section id="desk-review" aria-label="检查与结果"><h2>检查与结果</h2><div id="desk-check"></div><div id="desk-results"></div></section>
-</task-workbench>
-<details id="operation-panel" class="operation-panel" open><summary><strong id="operation-title">操作日志</strong><span class="field-help">编译、体检、装配与运行的共享日志</span></summary><div class="operation-body"><div class="row"><button id="btn-stop">停止当前操作</button><button id="btn-export-log" disabled title="导出当前会话截至此刻的全部控制台日志">导出日志</button><span id="run-connection" class="field-help" role="status" aria-live="polite"></span></div><div id="desk-log-tools" class="row"><label>通道 <select id="log-channel"><option value="build">编译日志</option><option value="run" selected>运行日志</option></select></label><label>显示 <select id="log-filter"><option value="all">所有行</option><option value="error">错误</option><option value="warning">警告</option></select></label><label>高亮关键词 <input id="log-keyword" type="search" maxlength="120"></label><span id="log-window-note" class="field-help"></span></div>
-<pre id="channel-console" class="console" aria-label="所选通道的日志" tabindex="0"></pre><div id="compiler-diagnostics" aria-label="编译诊断"></div><pre id="run-console" class="console" aria-label="当前操作日志"></pre></div></details>
+
 <script src="workflow-state.js"></script>
 <script src="api-client.js"></script>
 <script src="project-build.js"></script>

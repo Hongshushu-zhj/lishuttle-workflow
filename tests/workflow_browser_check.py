@@ -192,7 +192,7 @@ class Fixture:
             return dict(lines=lines[since:since + limit], total=len(lines), next_since=min(len(lines), since + limit),
                         has_more=since + limit < len(lines), status=report['status'], exit=report['exit'],
                         result=dict(verdict=report['verdict']), context=report['context'], archive=report['archive'], label=report['label'])
-        if endpoint == 'open_folder':
+        if endpoint in ('open_folder', 'open_result_directory'):
             return dict(ok=True)
         if endpoint == 'indoor_building_export':
             return self.building_status()
@@ -315,7 +315,9 @@ class Handler(SimpleHTTPRequestHandler):
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError): pass
 
     def do_GET(self):
-        if self.path.startswith("/api/"):
+        if self.path.startswith("/api/events"):
+            self.send_error(404)
+        elif self.path.startswith("/api/"):
             self.api()
         else:
             super().do_GET()
@@ -344,27 +346,31 @@ def check_existing_runtime(page, fixture, passed):
     existing_before = dict(fixture.runtime_xml[STATE['project']])
     other_before = dict(fixture.runtime_xml[PROJECT_B])
     renders = fixture.render_count
+    page.locator('[data-pipeline-stage="assembly"]').click()
     expect(page.locator('#runtime-config-mode')).to_have_value('existing')
     expect(page.locator('#runtime-config-select option')).to_have_count(2)
-    page.locator('input[name="func"][value="predindoor"]').check()
-    page.locator('#task-id').fill('7')
-    page.locator('#task-id').press('Tab')
+    page.locator('#existing-func-select').select_option('predindoor')
+    page.locator('#existing-task-id').fill('7')
+    page.locator('#existing-task-id').press('Tab')
     page.locator('#runtime-config-select').select_option('saved.xml')
     page.locator('#btn-runtime-config-use').click()
+    expect(page.locator('#panel-workspace')).to_be_visible()
     depth = page.locator('#params-area input[data-tag="MaxDeepth"]')
     expect(depth).to_have_value('3')
     settled()
     expect(page.locator('#job-name')).to_have_value('actual-A')
     expect(page.locator('#job-name')).to_have_attribute('readonly', '')
     expect(page.locator('#csv-path')).to_have_value('C:/fixture/external-actual-A/ap.csv')
+    expect(page.locator('#desk-func-select')).to_have_value('predindoor')
+    expect(page.locator('#desk-task-id')).to_have_value('7')
     expect(page.locator('#btn-preflight')).to_be_enabled()
     expect(page.locator('#btn-render')).to_be_disabled()
     expect(page.locator('#btn-run')).to_be_disabled()
     assert fixture.runtime_xml[STATE['project']] == existing_before
     assert page.evaluate('S.job.schema') == 'saved.xml'
-    passed.append('existing XML loads byte-preserving parameters and actual CSV without a task package or assembly')
+    passed.append('existing XML loads byte-preserving parameters and actual CSV into the workspace')
 
-    page.locator('#csv-editor summary').click()
+    page.locator('#tab-btn-csv').click()
     page.locator('#btn-csv-load').click()
     expect(page.locator('#csv-wrap td[contenteditable]')).to_have_count(2)
     csv_request = [body for endpoint, body in fixture.requests if endpoint == 'csv'][-1]
@@ -377,6 +383,7 @@ def check_existing_runtime(page, fixture, passed):
     expect(page.locator('#csv-wrap td[contenteditable]').first).to_have_text('1')
     passed.append('existing XML CSV comes from its actual path and an unsaved CSV blocks project switching')
 
+    page.locator('#tab-btn-params').click()
     depth.fill('4')
     depth.press('Tab')
     expect(page.locator('#hint')).to_contain_text('MaxDeepth 已写入')
@@ -387,9 +394,11 @@ def check_existing_runtime(page, fixture, passed):
     page.locator('#btn-preflight').click()
     expect(page.locator('#btn-run')).to_be_enabled()
     page.locator('#project').select_option(PROJECT_B)
+    page.locator('[data-pipeline-stage="setup"]').click()
     expect(page.locator('#current-project-path')).to_have_text(PROJECT_B)
     settled()
     assert page.evaluate('S.job === null && S.sid === 0 && S.runVerdict === null')
+    page.locator('[data-pipeline-stage="assembly"]').click()
     page.locator('#runtime-config-select').select_option('saved.xml')
     page.locator('#btn-runtime-config-use').click()
     expect(page.locator('#job-name')).to_have_value('actual-B')
@@ -404,21 +413,21 @@ def check_existing_runtime(page, fixture, passed):
     assert fixture.runtime_xml[STATE['project']]['saved.xml'] == saved_a
     assert fixture.runtime_xml[PROJECT_B] == other_before
     page.reload(wait_until='networkidle')
+    expect(page.locator('#panel-workspace')).to_be_visible()
     expect(page.locator('#params-area input[data-tag="MaxDeepth"]')).to_have_value('4')
-    expect(page.locator('#task-id')).to_have_value('7')
+    expect(page.locator('#desk-task-id')).to_have_value('7')
     settled()
     expect(page.locator('#btn-run')).to_be_disabled()
     assert page.evaluate('S.job.schema === "saved.xml" && S.job.name === "actual-A" && S.sid === 0 && !S.workflow.preflight')
-    page.evaluate("document.querySelectorAll('.workflow-stage').forEach(stage => stage.open = true)")
     page.screenshot(path=str(ROOT / 'docs/superpowers/screenshots/workflow-runtime-config.png'), full_page=True)
     passed.append('A to B to A and page reload restore the saved parameter with project isolation and fresh preflight required')
 
     page.locator('#btn-preflight').click()
     expect(page.locator('#btn-run')).to_be_enabled()
-    page.locator('input[name="func"][value="pred"]').check()
+    page.locator('#desk-func-select').select_option('pred')
     settled()
-    page.locator('#task-id').fill('8')
-    page.locator('#task-id').press('Tab')
+    page.locator('#desk-task-id').fill('8')
+    page.locator('#desk-task-id').press('Tab')
     settled()
     expect(page.locator('#assembly-summary')).to_contain_text('已加载')
     expect(page.locator('#btn-preflight')).to_be_enabled()
@@ -428,8 +437,9 @@ def check_existing_runtime(page, fixture, passed):
     page.locator('#btn-preflight').click()
     expect(page.locator('#btn-run')).to_be_enabled()
     assert fixture.render_count == renders
-    passed.append('function and task ID changes persist, retain loaded XML and need only preflight')
+    passed.append('function and task ID changes directly in workspace persist, retain loaded XML and need only preflight')
 
+    page.locator('[data-pipeline-stage="results"]').click()
     page.locator('#btn-results').click()
     expect(page.locator('#result-files')).to_contain_text('fixture.dem')
     directory_request = [body for endpoint, body in fixture.requests if endpoint == 'results'][-1]
@@ -438,7 +448,8 @@ def check_existing_runtime(page, fixture, passed):
     expect(page.locator('#result-status')).not_to_have_class('badge ok')
     passed.append('directory browsing uses the real schema filename and XML output/name without restoring a success verdict')
 
-    page.locator('#runtime-config-mode').select_option('import')
+    page.locator('[data-pipeline-stage="assembly"]').click()
+    page.locator('.mode-tab[data-config-mode="import"]').click()
     page.locator('#runtime-import-source').fill(EXTERNAL_XML)
     page.locator('#runtime-import-name').fill('saved.xml')
     page.locator('#btn-runtime-import-preview').click()
@@ -461,6 +472,7 @@ def check_existing_runtime(page, fixture, passed):
     page.locator('#btn-runtime-import-preview').click()
     expect(page.locator('#btn-runtime-import-apply')).to_be_enabled()
     page.locator('#btn-runtime-import-apply').click()
+    expect(page.locator('#panel-workspace')).to_be_visible()
     expect(page.locator('#runtime-config-mode')).to_have_value('existing')
     expect(page.locator('#runtime-config-select')).to_have_value('imported.xml')
     expect(page.locator('#job-name')).to_have_value('external-root')
@@ -489,47 +501,35 @@ def check():
             page = context.new_page()
             page.on("pageerror", lambda error: errors.append(error.stack))
             page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="networkidle")
-            expect(page.locator("#workflow-nav button")).to_have_count(6)
+            expect(page.locator("#workflow-nav button")).to_have_count(4)
             assert not errors, errors
-            passed.append("bootstrap, six stage navigation, no pageerrors")
-            expect(page.locator('#stage-project #project')).to_have_value(STATE['project'])
-            expect(page.locator('#stage-project #current-project-path')).to_have_text(STATE['project'])
+            passed.append("bootstrap, 4-stage unified pipeline navigation, no pageerrors")
+
+            page.locator('[data-pipeline-stage="setup"]').click()
+            expect(page.locator('#panel-setup')).to_be_visible()
+            expect(page.locator('#app-header #project')).to_have_value(STATE['project'])
+            expect(page.locator('#panel-setup #current-project-path')).to_have_text(STATE['project'])
             expect(page.locator('#current-project-name')).to_have_text('当前项目：project')
-            expect(page.locator('header #project, header #env-note')).to_have_count(0)
-            passed.append("project selection, identity and environment stay together in the project stage")
-            for name in ('project', 'build', 'inputs', 'assembly', 'check', 'run'):
-                stage = page.locator('#stage-' + name)
-                summary = stage.locator(':scope > summary')
-                collapse = summary.locator('.stage-toggle-collapse')
-                expect(collapse).to_be_visible()
-                assert summary.locator('.stage-toggle').bounding_box()['height'] >= 44
-                collapse.click()
-                expect(summary.locator('.stage-toggle-expand')).to_be_visible()
-                expect(stage.locator(':scope > .stage-body')).to_be_hidden()
-                summary.focus()
-                summary.press('Enter')
-                expect(collapse).to_be_visible()
-                expect(stage.locator(':scope > .stage-body')).to_be_visible()
-                summary.press('Space')
-                expect(summary.locator('.stage-toggle-expand')).to_be_visible()
-                summary.locator('.stage-toggle-expand').click()
-                expect(collapse).to_be_visible()
-            passed.append("all six visible controls support click, Enter and Space without changing workflow readiness")
+            passed.append("project selection in header, path and build configuration in setup stage")
+
             expect(page.locator("#btn-build")).to_be_disabled()
             expect(page.locator("#btn-use-executable")).to_be_enabled()
             page.locator("#btn-use-executable").click()
             expect(page.locator("#hint")).to_contain_text("已使用匹配程序")
+            expect(page.locator('#panel-assembly')).to_be_visible()
             assert not any(name == "toolkit" for name, _ in fixture.requests)
-            passed.append("existing executable reuse with empty compiler settings")
+            passed.append("existing executable reuse advances to assembly stage without compiler settings")
+
             check_existing_runtime(page, fixture, passed)
-            page.locator('#runtime-config-mode').select_option('new')
+
+            page.locator('[data-pipeline-stage="assembly"]').click()
+            page.locator('.mode-tab[data-config-mode="new"]').click()
             page.locator('input[name="func"][value="pred"]').check()
             page.locator("#task-list .task").click()
             page.locator("#city-list .city").click()
             page.locator("#job-name").fill("Browser fixture")
             page.locator("#job-name").dispatch_event("change")
             page.locator("#use-existing-schema").check()
-            page.locator('[data-workflow-stage="assembly"]').click()
             page.locator("#btn-render").click()
             apply = page.locator("#btn-apply-schema")
             expect(apply).to_be_enabled()
@@ -546,9 +546,11 @@ def check():
             expect(page.locator("#hint")).to_contain_text("Fixture recoverable assembly error")
             expect(apply).to_be_enabled()
             apply.click()
+            expect(page.locator('#panel-workspace')).to_be_visible()
             expect(page.locator('#params-area [data-tag="CalcRadius"]')).to_be_visible()
             assert fixture.render_count == 2
-            passed.append("ordinary apply error allows manual retry, successful assembly loads parameters")
+            passed.append("ordinary apply error allows manual retry, successful assembly opens workspace parameters")
+
             page.locator("#btn-preflight").click()
             expect(page.locator("#btn-run")).to_be_enabled()
             parameter = page.locator('#params-area [data-tag="CalcRadius"]')
@@ -559,6 +561,7 @@ def check():
             expect(page.locator("#preflight-report")).to_contain_text("已过期")
             expect(page.locator("#assembly-summary")).to_contain_text("已装配")
             passed.append("successful XML parameter save invalidates preflight and preserves assembly")
+
             fixture.fail_parameter_once = True
             parameter.fill("1300")
             parameter.press("Tab")
@@ -579,6 +582,7 @@ def check():
             expect(page.locator('#params-area [data-tag="CalcRadius"]')).to_have_value("1300")
             fixture.fail_parameter_once = False
             passed.append("failed XML autosave retains draft across filtering, exposes retry and explicit discard")
+
             fixture.radius = "external-value"
             fixture.xml_revision += 1
             parameter = page.locator('#params-area [data-tag="CalcRadius"]')
@@ -592,18 +596,21 @@ def check():
             page.locator("#btn-params-discard").click()
             expect(page.locator('#params-area [data-tag="CalcRadius"]')).to_have_value("external-value")
             passed.append("external XML edit conflicts on save and retry, keeps local draft until explicit reload")
-            page.locator("#csv-editor summary").click()
+
+            page.locator("#tab-btn-csv").click()
             page.locator("#btn-csv-load").click()
             cell = page.locator("#csv-wrap td[contenteditable]").first
             cell.fill("2")
             expect(page.locator("#btn-csv-discard")).to_be_visible()
-            page.locator('input[name="func"][value="cali"]').click()
-            expect(page.locator('input[name="func"][value="pred"]')).to_be_checked()
+            expect(page.locator("#badge-csv-dirty")).to_be_visible()
+            page.locator('#desk-func-select').select_option('cali')
+            expect(page.locator('#desk-func-select')).to_have_value('pred')
             expect(cell).to_have_text("2")
             page.locator("#btn-csv-discard").click()
             expect(page.locator("#csv-wrap td[contenteditable]").first).to_have_text("1")
             expect(page.locator("#btn-csv-discard")).to_be_hidden()
             passed.append("unsaved CSV blocks input change and explicit discard reloads saved content")
+
             fixture.csv_rows = [["external"], ["2"]]
             fixture.csv_revision += 1
             cell = page.locator("#csv-wrap td[contenteditable]").first
@@ -617,6 +624,7 @@ def check():
             page.locator("#btn-csv-discard").click()
             expect(page.locator("#csv-wrap td[contenteditable]").first).to_have_text("external")
             passed.append("external CSV edit conflicts and keeps full table draft until explicit reload")
+
             for count in (2, 1, 0):
                 fixture.csv_headers = [["编号"], ["Cell ID"]][:count]
                 fixture.csv_revision += 1
@@ -635,6 +643,7 @@ def check():
                 assert fixture.csv_rows == [[f"first-{count}"], [f"second-{count}"]]
                 fixture.csv_rows = [["external"], ["2"]]
             passed.append("two, one and zero header rows preserve both records and advance revision after each save")
+
             fixture.csv_editable = False
             page.locator("#btn-csv-load").click()
             expect(page.locator("#csv-wrap td[contenteditable]")).to_have_count(0)
@@ -643,11 +652,14 @@ def check():
             page.evaluate("saveCsv()")
             assert sum(name == 'csv_save' for name, _ in fixture.requests) == saves
             passed.append("unknown engineering format is read only in the browser")
-            page.locator('input[name="func"][value="commsensing"]').check()
+
+            page.locator('#desk-func-select').select_option('commsensing')
             expect(page.locator("#assembly-summary")).to_contain_text("请重新装配")
             expect(page.locator("#btn-run")).to_be_disabled()
             passed.append("function change marks prior assembly stale and blocks run")
-            page.locator('input[name="func"][value="predindoor"]').check()
+
+            page.locator('#desk-func-select').select_option('predindoor')
+            page.locator('#tab-btn-params').click()
             page.evaluate('loadParams()')
             page.locator('#params-search').fill('')
             for tag in ('MaxDeepth', 'MaxReflection', 'MaxDiffraction', 'MaxPenetration',
@@ -666,6 +678,7 @@ def check():
             default.click()
             expect(page.locator('input[data-tag="MaxDeepth"]')).to_have_value('6')
             passed.append('indoor ray and scaling parameters display, save to XML and restore the indoor sample default')
+
             expect(page.locator('#indoor-building-panel')).to_be_visible()
             expect(page.locator('#indoor-building-status')).to_contain_text('未开启')
             page.locator('#btn-enable-indoor-building').click()
@@ -674,24 +687,29 @@ def check():
             page.locator('#params-search').fill('CalcRadius')
             expect(page.locator('#indoor-building-status')).to_contain_text('已开启')
             page.locator('#btn-indoor-building-build').click()
-            expect(page.locator('#stage-build')).to_be_visible()
-            passed.append('indoor export changes source only on click, preserves enabled status across filters and prompts rebuilding')
+            expect(page.locator('#panel-setup')).to_be_visible()
+            passed.append('indoor export changes source only on click, preserves enabled status across filters and routes to setup for rebuild')
+
             page.evaluate("toolkit('build')")
+            expect(page.locator('#operation-panel')).to_have_attribute('open', '')
             expect(page.locator('#run-connection')).to_have_text('日志已读取完整')
             expect(page.locator('#runtime-status')).to_have_text('平台空闲')
             assert page.evaluate('S.pollTimer === null && !S.runtime.busy && !S.inputTransition')
             page.locator('#build-mode').select_option('release')
-            passed.append('finished build drains logs, refreshes program state and releases input and runtime locks')
+            passed.append('finished build drains logs, opens operation drawer, refreshes program state and releases locks')
+
             job_before_history = page.evaluate('JSON.stringify(S.job)')
+            page.locator('[data-pipeline-stage="results"]').click()
             page.locator('[data-history-sid="701"]').click()
             expect(page.locator('#result-status')).to_contain_text('当时：成功')
             expect(page.locator('#result-status')).to_contain_text('当前文件：已变化')
             expect(page.locator('#result-status')).to_have_class('badge unknown')
             expect(page.locator('#btn-open-archive')).to_be_enabled()
             expect(page.locator('#run-connection')).to_have_text('历史日志已读取完整')
-            expect(page.locator('#run-console')).to_contain_text('history line 502')
+            expect(page.locator('#channel-console')).to_contain_text('history line 502')
             assert page.evaluate('JSON.stringify(S.job)') == job_before_history
             passed.append('recent run preserves assembly, separates historical success from overwritten current files, drains all log pages')
+
             with page.expect_download() as download:
                 page.locator('#btn-export-log').click()
             exported = Path(download.value.path()).read_text(encoding='utf-8-sig')
@@ -700,12 +718,14 @@ def check():
             page.locator('#btn-open-archive').click()
             expect(page.locator('#hint')).not_to_contain_text('打开失败')
             passed.append('historical export includes all 503 lines and archive folder is available')
+
             fixture.current_files = 'missing'
             page.locator('#btn-results').click()
             expect(page.locator('#result-status')).to_contain_text('有文件缺失')
             expect(page.locator('#result-files')).to_contain_text('当前输出目录不存在')
             expect(page.locator('#btn-open-archive')).to_be_enabled()
             passed.append('missing current output keeps historical evidence and archive accessible')
+
             page.locator('[data-history-sid="702"]').click()
             expect(page.locator('#run-connection')).to_have_text('历史日志已读取完整')
             expect(page.locator('#run-status')).to_contain_text('未确认')
@@ -716,19 +736,18 @@ def check():
             fixture.runtime = dict(busy=False, phase='idle')
             page.evaluate('refreshRuntimeState()')
             passed.append('interrupted history finishes reading; another instance cannot be cancelled or replace its console')
-            page.evaluate("document.querySelectorAll('.workflow-stage').forEach(x=>x.open=true)")
+
+            page.locator('[data-pipeline-stage="workspace"]').click()
+            page.evaluate("document.getElementById('operation-panel').open = false")
             for width, filename in [(1440, "workflow-desktop.png"), (390, "workflow-mobile.png"), (320, "workflow-narrow.png")]:
                 page.set_viewport_size(dict(width=width, height=1000))
                 page.evaluate("scrollTo(0,0)")
                 page.screenshot(path=str(screenshots / filename), full_page=True)
                 dimensions = page.evaluate("({width:innerWidth, scroll:document.documentElement.scrollWidth})")
                 assert dimensions["scroll"] <= dimensions["width"], dimensions
-                for name in ('project', 'build', 'inputs', 'assembly', 'check', 'run'):
-                    toggle = page.locator('#stage-' + name + ' > summary .stage-toggle')
-                    expect(toggle.locator('.stage-toggle-collapse')).to_be_visible()
-                    box = toggle.bounding_box()
-                    assert box['width'] >= 72 and box['height'] >= 44, box
                 passed.append(f"{width}px full page screenshot; no horizontal document overflow")
+
+            page.locator('[data-pipeline-stage="setup"]').click()
             long_project = "C:/fixture/" + "LongProjectName" * 16
             page.evaluate("state => applyProjectState(state)", {**STATE, "project": long_project, "projects": [long_project]})
             for width in (900, 1440):
@@ -737,7 +756,7 @@ def check():
                 expect(label).to_contain_text('LongProjectName')
                 dimensions = label.evaluate("node => ({width:node.clientWidth, scroll:node.scrollWidth})")
                 assert dimensions['scroll'] <= dimensions['width'], dimensions
-            passed.append("long project names wrap before status and toggle at tablet and desktop widths")
+            passed.append("long project names wrap cleanly at tablet and desktop widths")
             assert not errors, errors
             assert not fixture.unknown, fixture.unknown
             browser.close()
@@ -826,9 +845,9 @@ def check_workbench(confirmed=False, results=False):
             page = browser.new_page(viewport={'width': 1440, 'height': 900})
             errors = []; page.on('pageerror', lambda err: errors.append(str(err)))
             page.goto(f'http://127.0.0.1:{server.server_port}')
-            expect(page.locator('#view-wizard')).to_have_attribute('aria-pressed','true')
-            expect(page.locator('#stage-project #project')).to_be_visible()
-            page.locator('input[name="func"][value="predindoor"]').check()
+            expect(page.locator('#panel-assembly')).to_be_visible()
+            expect(page.locator('#app-header #project')).to_be_visible()
+            page.select_option('#existing-func-select','predindoor')
             page.select_option('#runtime-config-select','saved.xml'); page.click('#btn-runtime-config-use')
             if confirmed:
                 expect(page.locator('#runtime-config-details')).to_contain_text('launch.vs.json')
@@ -840,9 +859,9 @@ def check_workbench(confirmed=False, results=False):
                 page.click('#btn-runtime-config-use')
                 expect(page.locator('#runtime-config-status')).to_contain_text('可再次点击确认')
                 page.click('#btn-runtime-config-use')
-            expect(page.locator('#workbench')).to_be_visible(); expect(page.locator('#desk-project #project')).to_be_visible()
+            expect(page.locator('#panel-workspace')).to_be_visible(); expect(page.locator('#app-header #project')).to_be_visible()
             expect(page.locator('#context-task')).to_contain_text('#1')
-            expect(page.locator('#desk-resources #run-history-list')).to_be_visible()
+            expect(page.locator('#desk-resources #desk-history-quicklist')).to_be_visible()
             assert page.locator('#workbench').evaluate('n=>getComputedStyle(n).gridTemplateColumns.split(" ").length') == 3
             page.evaluate('window.originalProject = document.querySelector("#project")')
             editor=page.locator('#params-area input[data-tag="MaxDeepth"]'); expect(editor).to_be_visible()
@@ -856,8 +875,8 @@ def check_workbench(confirmed=False, results=False):
             if confirmed:
                 expect(page.locator('#preflight-report')).to_have_text('尚未检查当前修改')
                 expect(page.locator('#btn-run')).to_be_disabled()
-            page.click('#view-wizard'); expect(page.locator('#stage-project #project')).to_be_visible()
-            page.click('#view-workbench'); expect(editor).to_have_value('9'); assert page.evaluate('S.xmlDirty')
+            page.click('[data-pipeline-stage="setup"]'); expect(page.locator('#panel-setup')).to_be_visible()
+            page.click('[data-pipeline-stage="workspace"]'); expect(editor).to_have_value('9'); assert page.evaluate('S.xmlDirty')
             assert page.evaluate('originalProject === document.querySelector("#project")')
             assert not [n for n,_ in fixture.requests[boundary:] if n in ('param_write','csv_save','run','toolkit','build_and_run')]
             page.select_option('#project',PROJECT_B); expect(page.locator('#project')).to_have_value(STATE['project'])
@@ -874,11 +893,12 @@ def check_workbench(confirmed=False, results=False):
                 problem.click(); expect(editor).to_be_focused()
                 fixture.missing_input=False
             page.click('#btn-preflight'); expect(page.locator('#btn-run')).to_be_enabled()
-            expect(page.locator('#desk-actions #btn-run')).to_be_visible()
+            expect(page.locator('#pipeline-actions #btn-run')).to_be_visible()
             page.click('#btn-run'); expect(page.locator('#context-session')).to_contain_text('#704')
+            expect(page.locator('#operation-panel')).to_have_attribute('open','')
             expect(page.locator('#channel-console')).to_contain_text('Workbench run started')
             attachment = page.evaluate('S.consoleAttachment')
-            page.click('#view-wizard'); page.click('#view-workbench')
+            page.click('[data-pipeline-stage="setup"]'); page.click('[data-pipeline-stage="workspace"]')
             assert page.evaluate('[S.sid, S.consoleAttachment]') == [704, attachment]
             assert [body['schema'] for name, body in fixture.requests if name == 'run'] == ['saved.xml']
             batch = "Workbench.receive(703,'build',['OK','warning: 中文','error: <script>'],0,[])"
@@ -896,17 +916,15 @@ def check_workbench(confirmed=False, results=False):
             expect(page.locator('#btn-export-log')).to_be_disabled()
             fixture.runtime = dict(busy=False, phase='idle')
             page.evaluate('sessionStorage.clear()')
-            page.reload(); expect(page.locator('#desk-project #project')).to_be_visible(); expect(editor).to_be_visible()
-            page.set_viewport_size({'width':390,'height':844}); expect(page.locator('#desk-resources')).not_to_have_attribute('open','')
-            page.locator('#desk-resources > summary').focus(); page.keyboard.press('Enter'); expect(page.locator('#desk-xml #runtime-config-select')).to_be_visible()
+            page.reload(); expect(page.locator('#panel-workspace')).to_be_visible(); expect(editor).to_be_visible()
+            page.set_viewport_size({'width':390,'height':844})
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-            for control in ('#btn-run','#btn-stop','#btn-build-run'): expect(page.locator('#desk-actions '+control)).to_be_visible()
-            page.locator('#view-wizard').focus(); page.keyboard.press('Enter'); expect(page.locator('#stage-project #project')).to_be_visible()
+            for control in ('#btn-run','#btn-stop','#btn-build-run'): expect(page.locator('#pipeline-actions '+control)).to_be_visible()
+            page.locator('[data-pipeline-stage="setup"]').focus(); page.keyboard.press('Enter'); expect(page.locator('#panel-setup')).to_be_visible()
             assert page.evaluate('new Set([...document.querySelectorAll("[id]")].map(n=>n.id)).size === document.querySelectorAll("[id]").length')
-            page.reload(); expect(page.locator('#stage-project #project')).to_be_visible()
+            page.reload(); expect(page.locator('#panel-setup')).to_be_visible()
             if results:
-                page.set_viewport_size({'width':1440,'height':900}); page.click('#view-workbench')
-                page.locator('#desk-resources').evaluate('el=>el.open=true')
+                page.set_viewport_size({'width':1440,'height':900}); page.click('[data-pipeline-stage="results"]')
                 page.locator('#run-history-list [data-history-sid="704"]').click()
                 expect(page.locator('#result-card-title')).to_have_text('室内覆盖预测')
                 expect(page.locator('#result-card-body')).to_contain_text('80%')
@@ -928,7 +946,7 @@ def check_workbench(confirmed=False, results=False):
     finally:
         server.shutdown(); server.server_close(); thread.join()
     print('PASS: historical comparison, cancelled confirmation, rerun and independent result cards' if results else
-          'PASS: desktop and mobile workbench, shared controls, draft preservation, session logs and export')
+          'PASS: desktop and mobile unified workbench, shared controls, draft preservation, session logs and export')
 
 
 if __name__ == "__main__":

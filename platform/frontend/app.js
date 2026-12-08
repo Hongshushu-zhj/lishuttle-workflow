@@ -74,33 +74,81 @@ function workflowStatus() {
     disabled:true,reason:'已有 XML 可直接编辑和检查；新建配置请切换到“从样例新建／从任务包适配”'};
   return status;
 }
+
+function combinePipelineStatus(statuses) {
+  if (statuses.includes('active')) return 'active';
+  if (statuses.includes('failed')) return 'failed';
+  if (statuses.includes('stale')) return 'stale';
+  if (statuses.every(s => s === 'complete')) return 'complete';
+  if (statuses.includes('ready')) return 'ready';
+  return 'pending';
+}
+
 function refreshWorkflow() {
   const status = workflowStatus();
   const names = {pending:'待准备',ready:'可执行',active:'进行中',complete:'已就绪',stale:'需更新',failed:'需处理'};
-  const navigation=status.stages.map((stage,index)=>`<button type="button" data-workflow-stage="${stage.id}" class="workflow-link ${stage.status}"><span>${String(index+1).padStart(2,'0')} · ${stage.title}</span><small>${names[stage.status]}</small></button>`).join('');
-  if($('workflow-nav').innerHTML !== navigation) $('workflow-nav').innerHTML=navigation;
-  $('workflow-nav').querySelectorAll('[data-workflow-stage]').forEach(button=>button.onclick=()=>focusStage(button.dataset.workflowStage));
+  const byId = Object.fromEntries(status.stages.map(s => [s.id, s]));
+  const pipeline = [
+    { id: 'setup', num: '01', title: '环境与程序', status: combinePipelineStatus([byId.project.status, byId.build.status]),
+      reason: [byId.project.reason, byId.build.reason].filter(Boolean).join('；') },
+    { id: 'assembly', num: '02', title: '任务与装配', status: combinePipelineStatus([byId.inputs.status, byId.assembly.status]),
+      reason: [byId.inputs.reason, byId.assembly.reason].filter(Boolean).join('；') },
+    { id: 'workspace', num: '03', title: '参数与预检', status: byId.check.status, reason: byId.check.reason },
+    { id: 'results', num: '04', title: '运行与结果', status: byId.run.status, reason: byId.run.reason },
+  ];
+  const currentPipeline = typeof Workbench !== 'undefined' ? Workbench.currentStage() : 'setup';
+  const nav = $('workflow-nav');
+  const existing = [...(nav.querySelectorAll?.('[data-pipeline-stage]') || [])];
+  if (existing.length !== pipeline.length) {
+    nav.innerHTML = pipeline.map((step, index) =>
+      (index ? '<span class="pipeline-sep" aria-hidden="true">›</span>' : '') +
+      `<button type="button" data-pipeline-stage="${step.id}" class="pipeline-step ${step.status}${step.id === currentPipeline ? ' is-current' : ''}" title="${esc(step.reason || '').replace(/"/g, '&quot;')}">` +
+      `<span class="step-num">${step.num}</span><span>${step.title}</span><small class="step-badge">${names[step.status]}</small></button>`
+    ).join('');
+    nav.querySelectorAll('[data-pipeline-stage]').forEach(button => {
+      button.onmousedown = e => {
+        if (document.activeElement?.closest?.('#params-area,#csv-wrap')) e.preventDefault();
+      };
+      button.onclick = () => focusStage(button.dataset.pipelineStage);
+    });
+  } else {
+    pipeline.forEach((step, index) => {
+      const button = existing[index];
+      button.className = `pipeline-step ${step.status}${step.id === currentPipeline ? ' is-current' : ''}`;
+      button.title = step.reason || '';
+      const badge = button.querySelector?.('.step-badge');
+      if (badge) badge.textContent = names[step.status];
+    });
+  }
   status.stages.forEach(stage=>{
-    const node=$('stage-'+stage.id+'-status'); node.textContent=names[stage.status]; node.title=stage.reason;
+    const node=$('stage-'+stage.id+'-status');
+    if (!node) return;
+    node.textContent=names[stage.status]; node.title=stage.reason;
     node.className='stage-status '+stage.status;
   });
   const buttons={compile:'btn-build',assemble:'btn-render',preflight:'btn-preflight',run:'btn-run',cancel:'btn-stop'};
-  Object.entries(buttons).forEach(([key,id])=>{ const node=$(id), action=status.actions[key]; node.disabled=action.disabled; node.title=action.reason; });
+  Object.entries(buttons).forEach(([key,id])=>{ const node=$(id), action=status.actions[key]; if (!node) return; node.disabled=action.disabled; node.title=action.reason; });
   if ($('btn-build-run')) $('btn-build-run').disabled = status.actions.compile.disabled || !!buildRunBlocker();
   if (S.buildRun && $('btn-stop')) $('btn-stop').disabled = false;
   [['build','compile'],['assembly','assemble'],['check','preflight'],['run','run']].forEach(([id,key])=>{
-    $(''+id+'-action-reason').textContent=(id === 'build' && selectedBuildStatus()?.built && !S.runtime?.busy ? '可直接使用已识别程序。' : '') + (status.actions[key].reason || ({build:'可编译所选配置，或继续使用匹配的已有程序',assembly:'输入已准备，可以装配',check:'可以检查当前配置',run:'本次检查通过，可以启动'})[id]);
+    const reasonNode = $(''+id+'-action-reason');
+    if (!reasonNode) return;
+    reasonNode.textContent=(id === 'build' && selectedBuildStatus()?.built && !S.runtime?.busy ? '可直接使用已识别程序。' : '') + (status.actions[key].reason || ({build:'可编译所选配置，或继续使用匹配的已有程序',assembly:'输入已准备，可以装配',check:'可以检查当前配置',run:'本次检查通过，可以启动'})[id]);
   });
   refreshSchemaApplyState();
-  $('btn-use-executable').disabled=!!S.inputTransition || !!S.runtime?.busy || !!S.pollTimer || !!S.csvDirty || !!S.xmlDirty || !selectedBuildStatus()?.built;
+  if ($('btn-use-executable')) $('btn-use-executable').disabled=!!S.inputTransition || !!S.runtime?.busy || !!S.pollTimer || !!S.csvDirty || !!S.xmlDirty || !selectedBuildStatus()?.built;
   if (typeof refreshIndoorBuildingButtons === 'function') refreshIndoorBuildingButtons();
   ['btn-params-save','btn-params-discard'].forEach(id=>{
-    $(id).classList[S.xmlDirty ? 'remove' : 'add']('hidden');
-    $(id).disabled=!!S.inputTransition || !!S.parameterWrites || !!S.runtime?.busy;
+    const btn = $(id);
+    if (!btn) return;
+    btn.classList[S.xmlDirty ? 'remove' : 'add']('hidden');
+    btn.disabled=!!S.inputTransition || !!S.parameterWrites || !!S.runtime?.busy;
   });
-  $('assembly-summary').textContent=!S.job ? '尚未加载或装配运行配置' : status.assemblyCurrent
-    ? `${S.job.mode === 'existing' ? '已加载' : '已装配'}：${S.job.schema} · XML name=${S.job.name} · ${S.job.func} · 任务 ${S.job.taskId}`
-    : `先前装配：${S.job.schema}；输入已改变，请重新装配`;
+  if ($('assembly-summary')) {
+    $('assembly-summary').textContent=!S.job ? '尚未加载或装配运行配置' : status.assemblyCurrent
+      ? `${S.job.mode === 'existing' ? '已加载' : '已装配'}：${S.job.schema} · XML name=${S.job.name} · ${S.job.func} · 任务 ${S.job.taskId}`
+      : `先前装配：${S.job.schema}；输入已改变，请重新装配`;
+  }
   if (!S.job) $('preflight-report').textContent='请选择运行配置后检查';
   else if (S.xmlDirty || S.csvDirty || (S.projectDraft?.PRESET || '') !== (S.projectConfig?.PRESET || '')) $('preflight-report').textContent='尚未检查当前修改';
   else if (S.workflow.preflight && !status.preflightCurrent) $('preflight-report').textContent='检查已过期：'+(S.workflow.staleReason || '输入内容已变化')+'。请重新检查。';
@@ -113,37 +161,53 @@ function refreshWorkflow() {
   return status;
 }
 function refreshActiveStage() {
-  $('workflow-nav').querySelectorAll('[data-workflow-stage]').forEach(node=>{
-    if(node.dataset.workflowStage === S.activeStage) node.setAttribute('aria-current','step');
-    else node.removeAttribute('aria-current');
+  const current = typeof Workbench !== 'undefined' ? Workbench.currentStage() : S.activeStage;
+  $('workflow-nav').querySelectorAll('[data-pipeline-stage],[data-workflow-stage]').forEach(node=>{
+    const id = node.dataset.pipelineStage || node.dataset.workflowStage;
+    const isCurrent = id === current;
+    node.classList?.toggle?.('is-current', isCurrent);
+    if (isCurrent) node.setAttribute?.('aria-current','step');
+    else node.removeAttribute?.('aria-current');
   });
 }
 function focusStage(id) {
-  if (typeof Workbench !== 'undefined' && Workbench.focusStage(id)) return;
-  const stage=$('stage-'+id); if (!stage) return;
-  stage.open=true; S.activeStage=id; refreshActiveStage();
-  stage.scrollIntoView?.({behavior:'smooth',block:'start'});
+  const legacyStage = $('stage-' + id);
+  if (legacyStage) legacyStage.open = true;
+  S.activeStage = id;
+  if (typeof Workbench !== 'undefined' && Workbench.focusStage(id)) {
+    refreshActiveStage();
+    return;
+  }
+  refreshActiveStage();
+  legacyStage?.scrollIntoView?.({behavior:'smooth',block:'start'});
 }
 function showOperation(title) {
-  const panel=$('operation-panel'); panel.open=true;
-  if (title) $('operation-title').textContent=title;
-  panel.scrollIntoView?.({behavior:'smooth',block:'start'});
+  const panel=$('operation-panel');
+  if (panel) panel.open=true;
+  if (title && $('operation-title')) $('operation-title').textContent=title;
+  $('btn-show-operation')?.classList?.add('is-open');
 }
 
+let toastTimer = null;
 function toast(msg, ok = true) {
   const el = $("hint");
+  if (!el) return;
   el.textContent = msg;
-  el.style.background = ok ? "#fffbe6" : "#fee2e2";
-  setTimeout(() => { el.style.background = "#fffbe6"; }, 4000);
+  el.classList?.remove('is-idle');
+  el.classList?.[ok ? 'remove' : 'add']('is-error');
+  if (el.style) el.style.background = ok ? "" : "#fee2e2";
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList?.add('is-idle');
+    el.classList?.remove('is-error');
+    if (el.style) el.style.background = "";
+  }, 4200);
 }
 
 /* ---------------- 初始化 ---------------- */
 
 async function init() {
-  if (typeof customElements === 'undefined') Workbench.init();
-  else if (!customElements.get('task-workbench')) customElements.define('task-workbench', class extends HTMLElement {
-    connectedCallback() { Workbench.init(); }
-  });
+  if (typeof Workbench !== 'undefined') Workbench.init();
   const st = await get("state");
   if (st.error) return toast(st.error, false);
   applyProjectState(st);
@@ -169,9 +233,11 @@ async function init() {
   await refreshRuntimeState(true);
   S.runtimeTimer = setInterval(() => refreshRuntimeState(true), 1200);
   $("btn-project-config").onclick = () => {
-    const open = $("project-config-form").classList.contains("hidden");
-    $("project-config-form").classList.toggle("hidden", !open);
-    $("btn-project-config").setAttribute("aria-expanded", String(open));
+    focusStage('setup');
+    const form = $("project-config-form");
+    form.classList.remove("hidden");
+    $("btn-project-config").setAttribute("aria-expanded", "true");
+    form.scrollIntoView?.({behavior:'smooth', block:'nearest'});
   };
   $("project-config-form").onsubmit = async event => {
     event.preventDefault();
@@ -212,7 +278,13 @@ async function init() {
 function bindActions() {
   $("btn-doctor").onclick = () => toolkit("doctor");
   $("btn-use-executable").onclick = useExecutable;
-  $("btn-show-operation").onclick = () => showOperation();
+  $("btn-show-operation").onclick = () => {
+    const panel = $('operation-panel');
+    if (panel) {
+      panel.open = !panel.open;
+      $('btn-show-operation')?.classList?.toggle('is-open', !!panel.open);
+    } else showOperation();
+  };
   $("btn-csv-discard").onclick = discardCsvChanges;
   $("btn-params-save").onclick=savePendingParameters;
   $("btn-params-discard").onclick=discardParameterChanges;
@@ -249,10 +321,26 @@ function bindActions() {
   document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => switchTab(b));
 }
 
-function switchTab(btn) {
-  const name=btn?.dataset?.tab;
-  focusStage(({params:'check',csv:'inputs',run:'run',results:'run'})[name] || 'inputs');
-  if (name === 'csv') $('csv-editor').open=true;
+function switchTab(target) {
+  const name = typeof target === 'string' ? target : target?.dataset?.tab;
+  if (name === 'params') {
+    focusStage('workspace');
+    if (typeof Workbench !== 'undefined') Workbench.selectEditorTab?.('params');
+  } else if (name === 'csv') {
+    focusStage('workspace');
+    if (typeof Workbench !== 'undefined') Workbench.selectEditorTab?.('csv');
+    if ($('csv-editor')) $('csv-editor').open = true;
+  } else if (name === 'run') {
+    if (typeof Workbench !== 'undefined' && Workbench.currentStage?.() === 'workspace') {
+      showOperation();
+    } else {
+      focusStage('results');
+    }
+  } else if (name === 'results') {
+    focusStage('results');
+  } else {
+    focusStage('assembly');
+  }
 }
 
 function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;"); }

@@ -51,7 +51,11 @@ function renderRuntimeConfigMode() {
   $('runtime-config-mode').value = mode;
   $('runtime-existing-panel').classList.toggle('hidden', mode !== 'existing');
   $('runtime-import-panel').classList.toggle('hidden', mode !== 'import');
+  $('new-assembly-panel')?.classList?.toggle?.('hidden', mode !== 'new');
   ['task-catalogs','assembly-input-files','assembly-resource-options'].forEach(id => $(id).classList.toggle('hidden', mode !== 'new'));
+  document.querySelectorAll?.('.mode-tab[data-config-mode]')?.forEach(btn => {
+    btn.setAttribute?.('aria-selected', String(btn.dataset.configMode === mode));
+  });
   $('job-name').readOnly = mode !== 'new';
   if (mode !== 'new' && S.job?.mode === 'existing') $('job-name').value = S.job.name;
   refreshRuntimeConfigActions();
@@ -140,6 +144,7 @@ async function refreshRuntimeConfigs({restore = false, internal = false} = {}) {
     select.value = selected?.schema || (S.runtimeCatalog.configs.some(item=>item.schema === previous) ? previous : '');
     $('runtime-config-status').textContent = `当前运行目录：${result.directory || '未配置'}；共 ${S.runtimeCatalog.configs.length} 份配置。`;
     showRuntimeConfigDetails();
+    if (typeof Workbench !== 'undefined') Workbench.renderQuickLists?.();
     if (!selected?.schema) return;
     const entry = S.runtimeCatalog.configs.find(item => item.schema === selected.schema);
     if (!entry || entry.loadable === false) {
@@ -204,7 +209,7 @@ function rememberRuntimeRevision(revision) {
   if (entry) entry.revision = revision;
 }
 
-function applyActivatedRuntimeConfig(result, {changed = false} = {}) {
+function applyActivatedRuntimeConfig(result, {changed = false, restore = false} = {}) {
   S.runtimeConfigMode = 'existing'; S.job = {...result.job,mode:'existing'};
   S.runtimeRevision = result.revision;
   S.func = S.job.func; $('job-name').value = S.job.name; $('task-id').value = String(S.job.taskId);
@@ -219,7 +224,7 @@ function applyActivatedRuntimeConfig(result, {changed = false} = {}) {
   $('runtime-config-status').textContent = `${changed ? '文件内容已变化，已加载最新内容。' : ''}已加载 ${S.job.schema}；保留 XML 原参数，运行前需重新检查。` +
     (result.selection_warning ? `\n选择记忆提示：${result.selection_warning}` : '') +
     (result.cleanup_warning ? `\n${result.cleanup_warning}` : '');
-  focusStage('check');
+  if (!restore || (typeof Workbench !== 'undefined' && !Workbench.hasStagePreference?.())) focusStage('check');
 }
 
 async function activateRuntimeConfig(schema = $('runtime-config-select').value, options = {}) {
