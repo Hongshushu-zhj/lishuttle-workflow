@@ -776,7 +776,8 @@ def check_workbench(confirmed=False, results=False):
             if confirmed and endpoint=='state': return dict(super().reply(endpoint,body),assembly_preview_version=2)
             if confirmed and endpoint=='preview_assembly':
                 self.requests.append((endpoint,body)); self.preview=body
-                return dict(preview_id='preview-1',files=[dict(path='launch.vs.json',action='修改',reason='同步启动项')])
+                skipped = [dict(path=f'D:\\workspace\\LAB\\Lab1407\\out\\build\\x64-release\\Bin\\file_{i}.dll', action='跳过', reason='保留已有基础文件') for i in range(30)]
+                return dict(preview_id='preview-1',files=[*skipped, dict(path='launch.vs.json',action='修改',reason='同步启动项')])
             if confirmed and endpoint=='commit_assembly':
                 self.requests.append((endpoint,body))
                 assert body['preview_id']=='preview-1' and body.get('request_id')
@@ -850,7 +851,13 @@ def check_workbench(confirmed=False, results=False):
             page.select_option('#existing-func-select','predindoor')
             page.select_option('#runtime-config-select','saved.xml'); page.click('#btn-runtime-config-use')
             if confirmed:
-                expect(page.locator('#runtime-config-details')).to_contain_text('launch.vs.json')
+                details = page.locator('#runtime-config-details')
+                expect(details).to_contain_text('launch.vs.json')
+                expect(details).to_contain_text('跳过保留（30 项）')
+                details_text = details.text_content()
+                assert details_text.index('launch.vs.json') < details_text.index('── 跳过保留')
+                assert '…' in details_text
+                assert details.bounding_box()['height'] <= 270
                 assert not [n for n,_ in fixture.requests if n=='commit_assembly']
                 def lose_first_reply(route):
                     assert route.fetch().ok
@@ -912,6 +919,38 @@ def check_workbench(confirmed=False, results=False):
             assert downloaded.value.suggested_filename.endswith('session-703.log')
             assert 'Fixture build complete' in downloaded.value.path().read_text(encoding='utf-8-sig')
             page.select_option('#log-channel','run'); page.select_option('#log-filter','all'); expect(page.locator('#channel-console')).to_contain_text('Workbench run started')
+            # Long MSVC compiler warnings stay in console by default; diagnostics fold with middle-ellipsized paths; terminal height is adjustable
+            page.evaluate("""() => {
+              const diags = Array.from({length: 25}, (_, i) => ({
+                file: `D:\\\\workspace\\\\LAB\\\\Lab1407\\\\ThirdPart\\\\include\\\\uplangraphic\\\\GeoXYRect${i}.h`,
+                line: 290 + i, log_line: i + 1, severity: 'warning', code: 'C4244',
+                message: '“=”: 从“double”转换到“s64”，可能丢失数据'
+              }));
+              const lines = diags.map(d => `${d.file}(${d.line}): warning ${d.code}: ${d.message}`);
+              Workbench.receive(703, 'build', lines, 0, diags);
+              diags.forEach(d => addCompilerDiagnostic(703, d));
+              document.getElementById('operation-panel').open = true;
+            }""")
+            expect(page.locator('#diagnostics-drawer')).to_be_visible()
+            expect(page.locator('#diagnostics-drawer')).not_to_have_attribute('open', '')
+            expect(page.locator('#diagnostics-summary')).to_contain_text('25 项警告')
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            pipe_box = page.locator('#pipeline-bar').bounding_box()
+            op_box = page.locator('#operation-panel > summary').bounding_box()
+            assert op_box['y'] >= pipe_box['y'] + pipe_box['height'], (pipe_box, op_box)
+            page.click('.op-size-btn[data-op-height="180"]')
+            compact_h = page.locator('#operation-panel .operation-body').bounding_box()['height']
+            page.click('.op-size-btn[data-op-height="520"]')
+            large_h = page.locator('#operation-panel .operation-body').bounding_box()['height']
+            assert large_h > compact_h + 150, (compact_h, large_h)
+            page.click('#diagnostics-summary')
+            expect(page.locator('#compiler-diagnostics .diag-jump').first).to_contain_text('…')
+            expect(page.locator('#compiler-diagnostics .diag-jump').first).to_contain_text('GeoXYRect0.h:290')
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            page.click('.op-size-btn[data-op-height="300"]')
+            page.screenshot(path=str(ROOT / 'docs/superpowers/screenshots/workflow-terminal.png'), full_page=False)
+            page.click('#log-wrap'); expect(page.locator('#channel-console')).to_have_class(re.compile('no-wrap'))
+            page.click('#log-wrap'); expect(page.locator('#channel-console')).not_to_have_class(re.compile('no-wrap'))
             page.evaluate('clearRuntimeEvidence()'); expect(page.locator('#channel-console')).to_be_empty()
             expect(page.locator('#btn-export-log')).to_be_disabled()
             fixture.runtime = dict(busy=False, phase='idle')

@@ -64,16 +64,31 @@ const Workbench = (() => {
     renderEditorFilePill();
   }
 
+  function compactPath(text, max = 48) {
+    const s = String(text || '');
+    if (s.length <= max || max < 14) return s;
+    const sep = s.includes('\\') && !s.includes('/') ? '\\' : '/';
+    const head = Math.max(8, Math.floor((max - 1) * 0.38));
+    const tail = Math.max(10, max - head - 1);
+    const rawHead = s.slice(0, head);
+    const rawTail = s.slice(-tail);
+    const hSep = rawHead.lastIndexOf(sep);
+    const tSep = rawTail.indexOf(sep);
+    const cleanHead = hSep > 4 ? rawHead.slice(0, hSep + 1) : rawHead;
+    const cleanTail = tSep >= 0 && rawTail.length - tSep > 8 ? rawTail.slice(tSep) : rawTail;
+    return `${cleanHead}…${cleanTail}`;
+  }
+
   function renderEditorFilePill() {
     const pill = $('desk-editor-file');
     if (!pill) return;
     if (editorTab === 'csv') {
       const csvPath = $('csv-path')?.value || '';
-      pill.textContent = csvPath ? `CSV：${csvPath}` : '未选择工参 CSV';
+      pill.textContent = csvPath ? `CSV：${compactPath(csvPath, 48)}` : '未选择工参 CSV';
       pill.title = csvPath;
     } else {
       const file = S.paramsData?.file || (S.job?.schema ? `当前 XML：${S.job.schema}` : '尚未加载运行 XML');
-      pill.textContent = file;
+      pill.textContent = compactPath(file, 48);
       pill.title = file;
     }
   }
@@ -254,9 +269,13 @@ const Workbench = (() => {
     }
     if ($('context-task')) $('context-task').textContent = job ? `${job.func} #${job.taskId}` : '未加载';
     if ($('desk-current-task')) {
-      $('desk-current-task').textContent = job
+      const fullTask = job
         ? `${job.name || job.func} · ${job.schema}${job.outDir ? `\n输出：${job.outDir}` : ''}`
         : '尚未加载任务，请在「任务与装配」中选择或新建。';
+      $('desk-current-task').textContent = job
+        ? `${job.name || job.func} · ${job.schema}${job.outDir ? `\n输出：${compactPath(job.outDir, 38)}` : ''}`
+        : fullTask;
+      $('desk-current-task').title = fullTask;
     }
     if ($('context-session')) {
       $('context-session').textContent = S.runtime?.busy
@@ -304,10 +323,55 @@ const Workbench = (() => {
       $('btn-machine-config')?.setAttribute('aria-expanded', 'false');
     });
     const opPanel = $('operation-panel');
+    const setTerminalHeight = (px, persist = true) => {
+      const maxH = Math.max(220, Math.floor((globalThis.innerHeight || 900) * 0.72));
+      const clamped = Math.max(150, Math.min(maxH, Math.round(Number(px) || 300)));
+      if (opPanel?.style) opPanel.style.setProperty('--op-height', `${clamped}px`);
+      document.querySelectorAll?.('.op-size-btn[data-op-height]')?.forEach(btn => {
+        btn.classList?.toggle?.('is-active', Math.abs(Number(btn.dataset.opHeight) - clamped) <= 24);
+      });
+      if (persist) { try { localStorage.setItem('lishuttle.terminalHeight', String(clamped)); } catch {} }
+    };
+    try {
+      const savedHeight = localStorage.getItem('lishuttle.terminalHeight');
+      if (savedHeight) setTerminalHeight(savedHeight, false);
+      else setTerminalHeight(300, false);
+    } catch { setTerminalHeight(300, false); }
+    document.querySelectorAll?.('.op-size-btn[data-op-height]')?.forEach(btn => {
+      btn.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (opPanel && !opPanel.open) opPanel.open = true;
+        setTerminalHeight(btn.dataset.opHeight, true);
+      };
+    });
+    const resizer = $('operation-resizer');
+    if (resizer) {
+      resizer.addEventListener?.('pointerdown', startEvent => {
+        if (!opPanel?.open) return;
+        startEvent.preventDefault();
+        const body = opPanel.querySelector?.('.operation-body');
+        const startHeight = body ? body.getBoundingClientRect().height : 300;
+        const startY = startEvent.clientY;
+        const onMove = moveEvent => setTerminalHeight(startHeight + (startY - moveEvent.clientY), false);
+        const onUp = upEvent => {
+          globalThis.removeEventListener?.('pointermove', onMove);
+          globalThis.removeEventListener?.('pointerup', onUp);
+          setTerminalHeight(startHeight + (startY - upEvent.clientY), true);
+        };
+        globalThis.addEventListener?.('pointermove', onMove);
+        globalThis.addEventListener?.('pointerup', onUp);
+      });
+    }
     if (opPanel) {
       opPanel.addEventListener('toggle', () => {
         $('btn-show-operation')?.classList?.toggle('is-open', !!opPanel.open);
       });
+    }
+    if ($('log-wrap')) {
+      $('log-wrap').onchange = () => {
+        $('channel-console')?.classList?.toggle('no-wrap', !$('log-wrap').checked);
+      };
     }
     if ($('log-channel')) $('log-channel').onchange = () => { channel = $('log-channel').value; renderLog(); };
     if ($('log-filter')) $('log-filter').onchange = renderLog;
@@ -414,7 +478,7 @@ const Workbench = (() => {
   }
 
   return {
-    init, update, clearLogs, receive, locate,
+    init, update, clearLogs, receive, locate, compactPath,
     selectStage, selectEditorTab, setLastOutcome,
     syncExecutionControls, renderQuickLists,
     currentStage: () => currentStage,

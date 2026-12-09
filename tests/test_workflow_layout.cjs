@@ -61,7 +61,7 @@ for (const id of ['tab-run', 'run-outcome', 'tab-results', 'result-files', 'resu
 }
 
 // Shared collapsible operation drawer remains outside stage panels
-for (const id of ['run-console', 'channel-console', 'log-channel', 'log-filter', 'log-keyword', 'btn-export-log', 'compiler-diagnostics']) {
+for (const id of ['operation-resizer', 'run-console', 'channel-console', 'log-channel', 'log-filter', 'log-keyword', 'log-wrap', 'btn-export-log', 'diagnostics-drawer', 'compiler-diagnostics']) {
   inside(id, 'operation-panel');
   assert.ok(!get(id).parents.some(n => panels.includes(n)), `${id} remains accessible outside stage panels`);
 }

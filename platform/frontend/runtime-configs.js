@@ -25,7 +25,8 @@ function clearRuntimeEvidence() {
   lastResultsDir = ''; lastArchiveDir = '';
   if (typeof clearHistoryComparison === 'function') clearHistoryComparison();
   if (typeof showBusinessCard === 'function') showBusinessCard(null);
-  ['run-console','run-outcome','result-validation','result-log'].forEach(id => $(id).textContent = '');
+  ['run-console','run-outcome','result-validation','result-log','compiler-diagnostics'].forEach(id => $(id) && ($(id).textContent = ''));
+  if ($('diagnostics-drawer')) { $('diagnostics-drawer').open = false; $('diagnostics-drawer').classList?.add('hidden'); }
   $('result-files').innerHTML = '';
   ['run-status','result-status'].forEach(id => $(id).classList.add('hidden'));
   ['btn-export-log','btn-open-dir','btn-open-archive'].forEach(id => $(id).disabled = true);
@@ -80,7 +81,19 @@ function setRuntimeConfigMode(mode) {
 }
 
 function assemblyFileList(report) {
-  return (report.files || []).map(f=>`${f.action}：${f.path}（${f.reason}）`).join('\n');
+  const files = report.files || [];
+  if (!files.length) return '';
+  const compact = p => (typeof Workbench !== 'undefined' && typeof Workbench.compactPath === 'function')
+    ? Workbench.compactPath(p, 52) : p;
+  const changes = files.filter(f => f.action !== '跳过');
+  const skipped = files.filter(f => f.action === '跳过');
+  const lines = [`变更预览：共 ${files.length} 项（待处理 ${changes.length} 项 · 跳过保留 ${skipped.length} 项）`];
+  for (const f of changes) lines.push(`• ${f.action}：${compact(f.path)}（${f.reason}）`);
+  if (skipped.length) {
+    if (changes.length) lines.push('', `── 跳过保留（${skipped.length} 项）──`);
+    for (const f of skipped) lines.push(`  ${f.action}：${compact(f.path)}（${f.reason}）`);
+  }
+  return lines.join('\n');
 }
 function currentAssemblySelection(schema) {
   return JSON.stringify([S.projectEpoch,S.profileRevision,S.machineRevision,S.runtimeCatalog?.scope,$('runtime-config-mode').value,schema,S.func,$('task-id').value]);
@@ -107,8 +120,12 @@ function refreshRuntimeConfigActions() {
 function showRuntimeConfigDetails() {
   S.existingPreview = null;
   const entry = runtimeConfigEntry();
-  $('runtime-config-details').textContent = !entry ? '' :
-    `文件：${entry.file || entry.path || entry.schema}\nXML 任务名：${entry.runtime_name || entry.name || '未识别'}\n` +
+  const compact = p => (typeof Workbench !== 'undefined' && typeof Workbench.compactPath === 'function')
+    ? Workbench.compactPath(p, 52) : p;
+  const details = $('runtime-config-details');
+  details.title = entry ? (entry.file || entry.path || entry.schema || '') : '';
+  details.textContent = !entry ? '' :
+    `文件：${compact(entry.file || entry.path || entry.schema)}\nXML 任务名：${entry.runtime_name || entry.name || '未识别'}\n` +
     `修改时间：${entry.modified ? historyDate(entry.modified) : '未记录'}` +
     (entry.scene ? `\n场景：${entry.scene}` : '') + (entry.reason ? `\n${entry.reason}` : '');
   refreshRuntimeConfigActions();

@@ -89,13 +89,27 @@ async function followBuildRun(operationId, epoch, schema) {
 function addCompilerDiagnostic(sid,d) {
   const list=$('compiler-diagnostics');
   const position=`${d.file}:${d.line}${d.column == null ? '' : ':'+d.column}`;
+  const shortFile=(typeof Workbench !== 'undefined' && typeof Workbench.compactPath === 'function')
+    ? Workbench.compactPath(d.file, 44) : d.file;
+  const shortPos=`${shortFile}:${d.line}${d.column == null ? '' : ':'+d.column}`;
   const jump=document.createElement('button'), copy=document.createElement('button');
   jump.type=copy.type='button';
-  jump.textContent=`日志第 ${d.log_line} 行：${position} ${d.code || ''} ${d.message}`;
+  jump.className='diag-jump '+(d.severity==='error'?'is-error':'is-warning');
+  jump.title=`日志第 ${d.log_line} 行：${position} ${d.code || ''} ${d.message}`;
+  jump.textContent=`第 ${d.log_line} 行 · ${shortPos} ${d.code || ''} ${d.message}`;
   jump.onclick=()=>{if (typeof Workbench !== 'undefined' && Workbench.locate(sid,d.log_line)) return; const line=$(`build-log-${sid}-${d.log_line}`); line?.scrollIntoView({block:'center'}); line?.focus();};
+  copy.className='mini diag-copy';
   copy.textContent='复制文件位置';
   copy.onclick=async()=>{try { await navigator.clipboard.writeText(position); } catch { toast(`文件位置：${position}`,false); }};
   list.append(jump,copy);
+  if (list.dataset) {
+    const errors=Number(list.dataset.errors || 0)+(d.severity==='error'?1:0);
+    const warnings=Number(list.dataset.warnings || 0)+(d.severity==='error'?0:1);
+    list.dataset.errors=String(errors); list.dataset.warnings=String(warnings);
+    const summary=$('diagnostics-summary'), drawer=$('diagnostics-drawer');
+    if (summary) summary.textContent=`编译诊断：${errors} 项错误 · ${warnings} 项警告（日志已在下方终端显示，点击展开定位列表）`;
+    if (drawer?.classList) drawer.classList.remove('hidden');
+  }
 }
 
 let savedCheckTimer, queuedCheck, checkSequence = 0;
@@ -428,7 +442,12 @@ function attachConsole(sid, title, onDone = null, {historical = false} = {}) {
   const con = $("run-console");
   con.textContent = title + "\n";
   const diagnosticList=$('compiler-diagnostics');
-  if (diagnosticList) diagnosticList.textContent='';
+  if (diagnosticList) {
+    diagnosticList.textContent='';
+    if (diagnosticList.dataset) { diagnosticList.dataset.errors='0'; diagnosticList.dataset.warnings='0'; }
+  }
+  const diagDrawer=$('diagnostics-drawer');
+  if (diagDrawer) { diagDrawer.open=false; diagDrawer.classList?.add('hidden'); }
   $('run-outcome').textContent = '';
   $("run-status").className = "badge running hidden";
   S.closeConsoleTransport?.();

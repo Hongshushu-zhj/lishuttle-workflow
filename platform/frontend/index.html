@@ -582,7 +582,7 @@
   </section>
 </main>
 
-<!-- 底部可折叠操作日志抽屉 -->
+<!-- 底部可折叠可调高度操作日志抽屉 -->
 <details id="operation-panel" class="operation-panel">
   <summary>
     <div class="op-summary-left">
@@ -590,9 +590,15 @@
       <span id="run-connection" class="field-help" role="status" aria-live="polite">空闲</span>
     </div>
     <div class="op-summary-right">
+      <div class="op-size-group" aria-label="终端显示高度">
+        <button type="button" class="mini op-size-btn" data-op-height="180">紧凑</button>
+        <button type="button" class="mini op-size-btn" data-op-height="300">标准</button>
+        <button type="button" class="mini op-size-btn" data-op-height="520">大屏</button>
+      </div>
       <span class="op-toggle-hint">展开 / 收起终端</span>
     </div>
   </summary>
+  <div id="operation-resizer" class="operation-resizer" title="上下拖动调节终端显示范围" aria-hidden="true"></div>
   <div class="operation-body">
     <div id="desk-log-tools" class="log-toolbar">
       <label>通道
@@ -611,12 +617,16 @@
       <label>高亮关键词
         <input id="log-keyword" type="search" maxlength="120" placeholder="输入关键词高亮">
       </label>
+      <label class="check-option"><input id="log-wrap" type="checkbox" checked> 自动换行</label>
       <span id="log-window-note" class="field-help"></span>
       <div class="log-actions">
         <button id="btn-export-log" type="button" disabled title="导出当前会话截至此刻的全部控制台日志">导出日志</button>
       </div>
     </div>
-    <div id="compiler-diagnostics" aria-label="编译诊断"></div>
+    <details id="diagnostics-drawer" class="diagnostics-drawer hidden">
+      <summary id="diagnostics-summary">编译诊断（点击展开定位列表）</summary>
+      <div id="compiler-diagnostics" aria-label="编译诊断"></div>
+    </details>
     <pre id="channel-console" class="console" aria-label="所选通道的日志" tabindex="0"></pre>
     <pre id="run-console" class="console hidden" aria-label="当前操作日志"></pre>
   </div>
